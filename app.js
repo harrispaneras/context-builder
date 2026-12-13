@@ -2,7 +2,7 @@
 import * as THREE from "./lib/three.module.min.js";
 import { OrbitControls } from "./lib/OrbitControls.js";
 import { earcut, union, intersection, difference } from "./lib/geomlibs.js";
-import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, SETTINGS } from "./core.js?v=11";
+import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, SETTINGS } from "./core.js?v=12";
 
 const NOMINATIM = "https://nominatim.openstreetmap.org/search";
 const OVERPASS = [
@@ -41,6 +41,17 @@ function log(msg, err = false) {
   el.appendChild(line);
   el.scrollTop = el.scrollHeight;
 }
+// -------------------------------------------------------------------- theme
+const cssVar = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+function applyTheme(t) {
+  document.documentElement.dataset.theme = t;
+  $("themeBtn").textContent = t === "dark" ? "Light" : "Dark";
+  try { localStorage.setItem("cb-theme", t); } catch (e) { /* storage unavailable */ }
+  themeMaterials();
+  if (state.model) { renderPreview(); drawOverlay(); }
+}
+$("themeBtn").addEventListener("click", () => applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
+
 // ---------------------------------------------------------- progress panel
 // steps: [{key, label, weight}] ; status: wait | run | ok | fail
 const progress = {
@@ -93,8 +104,8 @@ let marker = null, circle = null;
 function setSite(lat, lon, label, points = null) {
   state.site = { lat, lon, label: label || `${lat.toFixed(6)}, ${lon.toFixed(6)}`, points };
   if (!marker) {
-    marker = L.circleMarker([lat, lon], { radius: 7, color: "#d2452b", fillColor: "#d2452b", fillOpacity: 1 }).addTo(map);
-    circle = L.circle([lat, lon], { radius: state.radius, color: "#d2452b", weight: 1.5, fillOpacity: 0.04, dashArray: "4 4" }).addTo(map);
+    marker = L.circleMarker([lat, lon], { radius: 7, color: cssVar("--red"), fillColor: cssVar("--red"), fillOpacity: 1 }).addTo(map);
+    circle = L.circle([lat, lon], { radius: state.radius, color: cssVar("--red"), weight: 1.5, fillOpacity: 0.04, dashArray: "4 4" }).addTo(map);
   } else {
     marker.setLatLng([lat, lon]); circle.setLatLng([lat, lon]);
   }
@@ -367,7 +378,7 @@ function showStats() {
 
 function drawOverlay() {
   overlay.clearLayers();
-  const col = { Tagged: "#787878", FromLevels: "#a5a5a5", Estimated: "#e6963c" };
+  const col = { Tagged: cssVar("--tag"), FromLevels: cssVar("--lev"), Estimated: cssVar("--est") };
   for (const el of state.osm.elements) {
     const t = el.tags || {};
     if (el.type === "way" && el.geometry && t.building) {
@@ -376,13 +387,13 @@ function drawOverlay() {
         .bindTooltip(`${t.name || t.building} · ${h.top.toFixed(1)} m (${h.source})`).addTo(overlay);
     }
     if (el.type === "way" && el.geometry && t.railway && (t.tunnel === "yes" || t.railway === "subway")) {
-      L.polyline(el.geometry.map((g) => [g.lat, g.lon]), { color: "#aa4444", weight: 3, dashArray: "6 6" })
+      L.polyline(el.geometry.map((g) => [g.lat, g.lon]), { color: cssVar("--red"), weight: 2, dashArray: "6 6" })
         .bindTooltip(`${t.name || t.railway} (tunnel)`).addTo(overlay);
     }
   }
   if (state.cad?.features) for (const f of state.cad.features)
     for (const r of f.geometry?.rings || [])
-      L.polyline(r.map(([x, y]) => [y, x]), { color: "#3c6ec8", weight: 1, opacity: 0.8 }).addTo(overlay);
+      L.polyline(r.map(([x, y]) => [y, x]), { color: cssVar("--line-strong"), weight: 1, opacity: 0.9 }).addTo(overlay);
 }
 
 // --------------------------------------------------------------- 3D preview
@@ -393,7 +404,7 @@ function initThree() {
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   host.appendChild(renderer.domElement);
   scene = new THREE.Scene();
-  scene.background = new THREE.Color(0xeeede8);
+  scene.background = new THREE.Color(cssVar("--surface-sunken"));
   camera = new THREE.PerspectiveCamera(35, 1, 1, 20000);
   camera.up.set(0, 0, 1);
   controls = new OrbitControls(camera, renderer.domElement);
@@ -413,27 +424,40 @@ function resize() {
 }
 
 const lam = (color, extra = {}) => new THREE.MeshLambertMaterial({ color, side: THREE.DoubleSide, ...extra });
-const MAT = {
-  "Context::Buildings::Height tagged": lam(0xbdbcb6),
-  "Context::Buildings::Height from levels": lam(0xd8d7d1),
-  "Context::Buildings::Height estimated": lam(0xf0b674),
-  "Context::Buildings::NSW footprint, height estimated": lam(0xe09468),
-  "Context::Buildings::Lot-based estimate (no footprint data)": lam(0xf3d3a2),
-  "Context::Buildings::Parts (3D detail)": lam(0xc8c8d0),
-  "Context::Terrain": lam(0xe2ddd0),
-  "Context::Roads::Road surface": lam(0x9a9892, { polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }),
-  "Context::Roads::Bridges": lam(0x85858f),
-  "Context::Roads::Tunnels": lam(0x8c8cc8),
-  "Context::Rail::At grade": lam(0xa08a78),
-  "Context::Rail::Bridges": lam(0x8a6a5e),
-  "Context::Rail::Tunnels": lam(0xc85a5a),
-  tree: lam(0x86a876),
-  edge: new THREE.LineBasicMaterial({ color: 0x3a3936 }),
-  lot: new THREE.LineBasicMaterial({ color: 0x3c6ec8 }),
-  site: new THREE.LineBasicMaterial({ color: 0xd2452b }),
-  path: new THREE.LineBasicMaterial({ color: 0x9a8566 }),
-  kerb: new THREE.LineBasicMaterial({ color: 0x555550 }),
+const MAT = {};
+// preview colours per theme, all derived from the Harris Workspace palette
+const PALETTE = {
+  light: { bg: "#ebe6de", ground: "#e4ddd1", road: "#b5ada2", tag: "#cfc8bd", lev: "#e2dcd2", est: "#e9b98a", nsw: "#d99b78",
+    lot: "#efe0c8", part: "#d6d0c6", bridge: "#9c9389", rtun: "#8f9fd6", railg: "#a8998a", railb: "#8c7e70", railt: "#d9786f",
+    tree: "#9fb08f", edge: "#5e5750", lotline: "#8c8378", site: "#c4271c", path: "#a8998a", kerb: "#7d756b" },
+  dark: { bg: "#110f0e", ground: "#2a2622", road: "#4a443e", tag: "#6b645b", lev: "#5a544c", est: "#a9703c", nsw: "#94603f",
+    lot: "#6e5c44", part: "#625c55", bridge: "#585149", rtun: "#5068b8", railg: "#5e5146", railb: "#6b5b4c", railt: "#c0544a",
+    tree: "#4f6145", edge: "#14110f", lotline: "#7a7369", site: "#ff5c50", path: "#7a6b5c", kerb: "#918a80" },
 };
+function themeMaterials() {
+  const P = PALETTE[document.documentElement.dataset.theme === "dark" ? "dark" : "light"];
+  const set = (k, c, extra = {}) => { if (MAT[k]) { MAT[k].color.set(c); } else { MAT[k] = lam(c, extra); } };
+  set("Context::Buildings::Height tagged", P.tag);
+  set("Context::Buildings::Height from levels", P.lev);
+  set("Context::Buildings::Height estimated", P.est);
+  set("Context::Buildings::NSW footprint, height estimated", P.nsw);
+  set("Context::Buildings::Lot-based estimate (no footprint data)", P.lot);
+  set("Context::Buildings::Parts (3D detail)", P.part);
+  set("Context::Terrain", P.ground);
+  set("Context::Roads::Road surface", P.road, { polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+  set("Context::Roads::Bridges", P.bridge);
+  set("Context::Roads::Tunnels", P.rtun);
+  set("Context::Rail::At grade", P.railg);
+  set("Context::Rail::Bridges", P.railb);
+  set("Context::Rail::Tunnels", P.railt);
+  set("tree", P.tree);
+  for (const [k, c] of [["edge", P.edge], ["lot", P.lotline], ["site", P.site], ["path", P.path], ["kerb", P.kerb]]) {
+    if (MAT[k]) MAT[k].color.set(c); else MAT[k] = new THREE.LineBasicMaterial({ color: c });
+  }
+  MAT.groundFlat = MAT.groundFlat || lam(P.ground); MAT.groundFlat.color.set(P.ground);
+  if (scene) scene.background = new THREE.Color(P.bg);
+}
+themeMaterials();
 const groupOf = (layer) =>
   layer.includes("Buildings") ? "buildings" : layer.includes("Terrain") ? "terrain" :
   layer.includes("Rail") ? "rail" : layer.includes("Roads") ? "roads" : "other";
@@ -493,7 +517,8 @@ function renderPreview() {
   const pin = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, 60)]);
   group.add(new THREE.Line(pin, MAT.site));
   if (!m.meta.hasTerrain || !inc.terrain) {
-    const ground = new THREE.Mesh(new THREE.CircleGeometry(state.radius * 1.3, 64), lam(0xe2e0d9, { transparent: xray, opacity: xray ? 0.35 : 1 }));
+    MAT.groundFlat.transparent = xray; MAT.groundFlat.opacity = xray ? 0.35 : 1;
+    const ground = new THREE.Mesh(new THREE.CircleGeometry(state.radius * 1.3, 64), MAT.groundFlat);
     ground.position.z = -0.05; group.add(ground);
   }
   const R = state.radius;
@@ -545,3 +570,6 @@ async function download() {
   busy(false);
 }
 $("download").addEventListener("click", download);
+
+// restore the last theme used (dark sits better next to Rhino / Revit dark UIs)
+try { const t = localStorage.getItem("cb-theme"); if (t === "dark") applyTheme("dark"); } catch (e) { /* storage unavailable */ }
