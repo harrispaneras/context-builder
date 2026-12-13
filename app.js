@@ -2,7 +2,7 @@
 import * as THREE from "./lib/three.module.min.js";
 import { OrbitControls } from "./lib/OrbitControls.js";
 import { earcut, union } from "./lib/geomlibs.js";
-import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, SETTINGS } from "./core.js";
+import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, SETTINGS } from "./core.js?v=5";
 
 const NOMINATIM = "https://nominatim.openstreetmap.org/search";
 const OVERPASS = [
