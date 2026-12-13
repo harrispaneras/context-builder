@@ -3,7 +3,7 @@ import * as THREE from "./lib/three.module.min.js";
 import { OrbitControls } from "./lib/OrbitControls.js";
 import { earcut, union, intersection, difference, Delaunator } from "./lib/geomlibs.js?v=21";
 import { readPoints, parseHeader } from "./lidar.js?v=21";
-import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, terrainFromCloud, applyLidar, LIDAR_LAYER, SETTINGS } from "./core.js?v=22";
+import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, terrainFromCloud, applyLidar, LIDAR_LAYER, SETTINGS } from "./core.js?v=23";
 
 const NOMINATIM = "https://nominatim.openstreetmap.org/search";
 const OVERPASS = [
@@ -415,10 +415,16 @@ function rebuildModel(draw = true) {
 
 function showStats() {
   const s = state.model.stats, m = state.model.meta;
-  const est = s.Estimated + (s.NSW || 0) + (s.Ovt || 0) + (s.Lot || 0);
+  let measured = 0, mapped = 0, est = 0;
+  for (const b of state.model.buildings) {
+    if (b.hasParts) continue;
+    if (b.lidar) measured++;
+    else if (b.source === "Tagged" || b.source === "FromLevels") mapped++;
+    else est++;
+  }
   const rows = [
-    ['<span class="sw" style="background:var(--b-measured)"></span>Measured (LiDAR)', s.Lidar || 0],
-    ['<span class="sw" style="background:var(--b-mapped)"></span>From map data', s.Tagged + s.FromLevels],
+    ['<span class="sw" style="background:var(--b-measured)"></span>Measured (LiDAR)', measured],
+    ['<span class="sw" style="background:var(--b-mapped)"></span>From map data', mapped],
     ['<span class="sw" style="background:var(--b-est);outline:1px solid var(--red);outline-offset:-1px"></span>Estimated height', est],
     ["Roads", s.roads], ["Footpaths", s.paths], ["Rail lines", s.rail],
     ["Tunnels", s.tunnels], ["Bridges", s.bridges], ["Trees", s.trees], ["Lots", s.lots],
