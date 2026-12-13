@@ -1,9 +1,9 @@
 // Context Builder - web app (v2)
 import * as THREE from "./lib/three.module.min.js";
 import { OrbitControls } from "./lib/OrbitControls.js";
-import { earcut, union, intersection, difference, Delaunator } from "./lib/geomlibs.js?v=15";
-import { readPoints, parseHeader } from "./lidar.js?v=17";
-import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, applyLidar, LIDAR_LAYER, SETTINGS } from "./core.js?v=20";
+import { earcut, union, intersection, difference, Delaunator } from "./lib/geomlibs.js?v=21";
+import { readPoints, parseHeader } from "./lidar.js?v=21";
+import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, applyLidar, LIDAR_LAYER, SETTINGS } from "./core.js?v=21";
 
 const NOMINATIM = "https://nominatim.openstreetmap.org/search";
 const OVERPASS = [
@@ -408,23 +408,20 @@ function rebuildModel(draw = true) {
     { mode: state.mode, radius: state.radius, fillFromLots: $("fillLots").checked, addrPts: state.addrPts },
     { union, intersection, difference, earcut }, state.terrain, state.nswb, state.ovt);
   state.model.warnings.forEach((w) => log("  " + w, true));
-  if (state.cloud) applyLidar(state.model, state.cloud, { Delaunator, earcut });
+  if (state.cloud) applyLidar(state.model, state.cloud, { Delaunator, earcut, union, intersection, difference });
   showStats();
   if (draw) renderPreview();
 }
 
 function showStats() {
   const s = state.model.stats, m = state.model.meta;
+  const est = s.Estimated + (s.NSW || 0) + (s.Ovt || 0) + (s.Lot || 0);
   const rows = [
-    ...(s.Lidar ? [['<span class="sw" style="background:var(--lidar)"></span>LiDAR measured (height + roof)', s.Lidar]] : []),
-    ['<span class="sw" style="background:var(--tag)"></span>Buildings, height tagged', s.Tagged],
-    ['<span class="sw" style="background:var(--lev)"></span>Buildings, from levels', s.FromLevels],
-    ['<span class="sw" style="background:var(--est)"></span>Buildings, estimated', s.Estimated],
-    ['<span class="sw" style="background:var(--nsw)"></span>Extra NSW outlines', s.NSW],
-    ['<span class="sw" style="background:var(--ovt)"></span>Overture footprints', s.Ovt || 0],
-    ['<span class="sw" style="background:var(--lot)"></span>Lot-based estimates', s.Lot || 0],
-    ["3D building parts", s.parts], ["Roads", s.roads], ["Footpaths", s.paths], ["Rail lines", s.rail],
-    ["Tunnels (tubes)", s.tunnels], ["Bridges", s.bridges], ["Trees", s.trees], ["Lots", s.lots],
+    ['<span class="sw" style="background:var(--b-measured)"></span>Measured (LiDAR)', s.Lidar || 0],
+    ['<span class="sw" style="background:var(--b-mapped)"></span>From map data', s.Tagged + s.FromLevels],
+    ['<span class="sw" style="background:var(--b-est);outline:1px solid var(--red);outline-offset:-1px"></span>Estimated height', est],
+    ["Roads", s.roads], ["Footpaths", s.paths], ["Rail lines", s.rail],
+    ["Tunnels", s.tunnels], ["Bridges", s.bridges], ["Trees", s.trees], ["Lots", s.lots],
     ["Site lot", state.model.siteLot || "not found"],
     ["Ground at site", m.hasTerrain ? `RL ${m.siteZ.toFixed(1)} AHD` : "flat (no terrain)"],
   ];
@@ -435,7 +432,7 @@ function showStats() {
 
 function drawOverlay() {
   overlay.clearLayers();
-  const col = { Tagged: cssVar("--tag"), FromLevels: cssVar("--lev"), Estimated: cssVar("--est") };
+  const col = { Tagged: cssVar("--b-measured"), FromLevels: cssVar("--b-mapped"), Estimated: cssVar("--red") };
   for (const el of state.osm.elements) {
     const t = el.tags || {};
     if (el.type === "way" && el.geometry && t.building) {
@@ -484,27 +481,28 @@ const lam = (color, extra = {}) => new THREE.MeshLambertMaterial({ color, side: 
 const MAT = {};
 // preview colours per theme, all derived from the Harris Workspace palette
 const PALETTE = {
-  light: { bg: "#ebe6de", ground: "#e4ddd1", road: "#b5ada2", tag: "#cfc8bd", lev: "#e2dcd2", est: "#e9b98a", nsw: "#d99b78",
-    lot: "#efe0c8", ovt: "#d8bf9f", lidar: "#d9d5ce", part: "#d6d0c6", bridge: "#9c9389", rtun: "#8f9fd6", railg: "#a8998a", railb: "#8c7e70", railt: "#d9786f",
-    tree: "#9fb08f", edge: "#5e5750", lotline: "#8c8378", site: "#c4271c", path: "#a8998a", kerb: "#7d756b" },
-  dark: { bg: "#110f0e", ground: "#2a2622", road: "#4a443e", tag: "#6b645b", lev: "#5a544c", est: "#a9703c", nsw: "#94603f",
-    lot: "#6e5c44", ovt: "#7d6a52", lidar: "#77726b", part: "#625c55", bridge: "#585149", rtun: "#5068b8", railg: "#5e5146", railb: "#6b5b4c", railt: "#c0544a",
-    tree: "#4f6145", edge: "#14110f", lotline: "#7a7369", site: "#ff5c50", path: "#7a6b5c", kerb: "#918a80" },
+  light: { bg: "#ebe6de", ground: "#e4ddd1", road: "#b5ada2", walk: "#d2cbbf", measured: "#d9d5ce", mapped: "#e6e1d9", est: "#f0cfc9",
+    bridge: "#9c9389", rtun: "#a9a197", railg: "#a8a094", railb: "#8c8378", railt: "#8c8378",
+    tree: "#a9b39d", edge: "#5e5750", lotline: "#b5ada2", site: "#c4271c", path: "#a8a094", kerb: "#7d756b" },
+  dark: { bg: "#110f0e", ground: "#2a2622", road: "#4a443e", walk: "#3a3530", measured: "#77726b", mapped: "#5a554e", est: "#6a3a35",
+    bridge: "#585149", rtun: "#6b645b", railg: "#5e574e", railb: "#6b645b", railt: "#7a7369",
+    tree: "#4d5546", edge: "#14110f", lotline: "#4a443e", site: "#ff5c50", path: "#7a7369", kerb: "#918a80" },
 };
 function themeMaterials() {
   const P = PALETTE[document.documentElement.dataset.theme === "dark" ? "dark" : "light"];
   const set = (k, c, extra = {}) => { if (MAT[k]) { MAT[k].color.set(c); } else { MAT[k] = lam(c, extra); } };
-  set("Context::Buildings::Height tagged", P.tag);
-  set("Context::Buildings::Height from levels", P.lev);
+  set("Context::Buildings::Height tagged", P.mapped);
+  set("Context::Buildings::Height from levels", P.mapped);
   set("Context::Buildings::Height estimated", P.est);
-  set("Context::Buildings::NSW footprint, height estimated", P.nsw);
-  set("Context::Buildings::Lot-based estimate (no footprint data)", P.lot);
-  set("Context::Buildings::Overture footprint (aerial ML), height estimated", P.ovt);
-  set(LIDAR_LAYER, P.lidar);
-  set("Context::Buildings::Parts (3D detail)", P.part);
+  set("Context::Buildings::NSW footprint, height estimated", P.est);
+  set("Context::Buildings::Lot-based estimate (no footprint data)", P.est);
+  set("Context::Buildings::Overture footprint (aerial ML), height estimated", P.est);
+  set(LIDAR_LAYER, P.measured);
+  set("Context::Buildings::Parts (3D detail)", P.mapped);
   set("Context::Terrain", P.ground);
   set("Context::Roads::Road surface", P.road, { polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
   set("Context::Roads::Bridges", P.bridge);
+  set("Context::Roads::Footpath surface", P.walk, { polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3 });
   set("Context::Roads::Tunnels", P.rtun);
   set("Context::Rail::At grade", P.railg);
   set("Context::Rail::Bridges", P.railb);

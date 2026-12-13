@@ -22,7 +22,8 @@
     --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s6: 24px; --s8: 32px;
     --r-sm: 2px; --r-md: 4px; --r-lg: 8px;
     /* data colours (building height confidence) */
-    --tag: #8c8378; --lev: #b9b0a4; --est: #d98a3d; --nsw: #c97a52; --lot: #e8c9a0; --ovt: #c9ab88; --lidar: #a9a49c;
+    /* building data swatches: measured, from map data, estimated (red-soft = look here) */
+    --b-measured: #bdb6ab; --b-mapped: #e2ddd4; --b-est: #f0cfc9;
   }
   [data-theme="dark"] {
     --surface-paper: #171513; --surface-raised: #201d1a; --surface-sunken: #110f0e;
@@ -31,7 +32,7 @@
     --red: #ff5c50; --red-print: #ff5a4a; --red-soft: #3a1d1a; --on-red: #1a1410;
     --blue: #7397ff; --blue-soft: #1c2540; --on-blue: #1a1410;
     --shadow-pop: 0 8px 24px rgba(0,0,0,0.5);
-    --tag: #7a7369; --lev: #a49b8f; --est: #d98a3d; --nsw: #b86d47; --lot: #8f7552; --ovt: #7d6a52; --lidar: #8a857d;
+    --b-measured: #8a847b; --b-mapped: #57524b; --b-est: #6a3a35;
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; background: var(--surface-paper); color: var(--ink);
@@ -43,7 +44,6 @@
     overflow-y: auto; min-width: 0; }
   header { padding: var(--s6) var(--s4) var(--s4); border-bottom: 1px solid var(--line); }
   header .top { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--s2); flex-wrap: wrap; }
-  header .eyebrow { color: var(--red); }
   header h1 { margin: var(--s1) 0 0; font: 500 clamp(22px, 7cqi, 28px)/34px var(--font-din); letter-spacing: .02em; text-transform: uppercase; }
   header p { margin: var(--s1) 0 0; color: var(--ink-muted); font-size: 13px; line-height: 18px; }
   section { padding: var(--s4); border-bottom: 1px solid var(--line); }
@@ -56,9 +56,9 @@
   button { font: 500 14px/1 var(--font-sans); height: 32px; padding: 0 var(--s3); border-radius: var(--r-md); cursor: pointer;
     border: 1px solid var(--line-strong); background: var(--surface-raised); color: var(--ink); }
   button:hover { border-color: var(--ink); }
-  button.primary { background: var(--blue); border-color: var(--blue); color: var(--on-blue); width: 100%; height: 36px; }
+  button.primary { background: var(--blue); border-color: var(--blue); color: var(--on-blue); width: 100%; }
   button.primary:hover { filter: brightness(1.08); }
-  button.secondary { width: 100%; height: 36px; }
+  button.secondary { width: 100%; }
   button.quiet { border: 0; background: none; color: var(--ink-muted); padding: 0 var(--s2); }
   button.quiet:hover { color: var(--ink); }
   button:disabled { opacity: .45; cursor: default; filter: none; }
@@ -146,11 +146,9 @@
 <div class="app">
   <aside>
     <header>
-      <div class="top">
-        <span class="label eyebrow">Harris Workspace</span>
-      </div>
-      <h1>Context Builder</h1>
-      <p>Address to site context in MGA56, ready for Rhino and Revit.</p>
+      <span class="label">Context Builder</span>
+      <h1>Site context</h1>
+      <p>Address to massing, roads and terrain in MGA56, for Rhino and Revit.</p>
     </header>
 
     <section>
@@ -221,7 +219,7 @@
 
     <footer>
       Data © <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap contributors</a> (ODbL) ·
-      Lot boundaries, terrain, aerials and extra outlines © NSW Spatial Services (CC BY 4.0). Extra footprints © Overture Maps Foundation (Microsoft, Esri, Google; ODbL/CDLA). Heights are approximate; orange = estimated. Tunnel depths are approximate.
+      Lot boundaries, terrain, aerials and extra outlines © NSW Spatial Services (CC BY 4.0). Extra footprints © Overture Maps Foundation (Microsoft, Esri, Google; ODbL/CDLA). Heights are approximate; red tint = estimated. Tunnel depths are approximate.
     </footer>
   </aside>
 
@@ -238,13 +236,9 @@
       <label class="xray" id="xrayBox"><input type="checkbox" id="xray"> X-ray ground (see tunnels)</label>
       <div class="legend" id="legend" hidden>
         <span class="label">Building heights</span>
-        <div><span class="sw" style="background:var(--lidar)"></span>LiDAR measured</div>
-        <div><span class="sw" style="background:var(--tag)"></span>Height tagged</div>
-        <div><span class="sw" style="background:var(--lev)"></span>Height from levels</div>
-        <div><span class="sw" style="background:var(--est)"></span>Height estimated</div>
-        <div><span class="sw" style="background:var(--nsw)"></span>NSW outline, estimated</div>
-        <div><span class="sw" style="background:var(--ovt)"></span>Aerial ML footprint</div>
-        <div><span class="sw" style="background:var(--lot)"></span>Lot-based estimate</div>
+        <div><span class="sw" style="background:var(--b-measured)"></span>Measured (LiDAR)</div>
+        <div><span class="sw" style="background:var(--b-mapped)"></span>From map data</div>
+        <div><span class="sw" style="background:var(--b-est);outline:1px solid var(--red);outline-offset:-1px"></span>Estimated</div>
       </div>
       <div class="busy" id="busy" role="status" aria-live="polite">
         <div class="pcard">
@@ -258,6 +252,6 @@
 </div>
 
 <script src="lib/leaflet/leaflet.js"></script>
-<script type="module" src="app.js?v=20"></script>
+<script type="module" src="app.js?v=21"></script>
 </body>
 </html>
