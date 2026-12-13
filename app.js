@@ -2,7 +2,7 @@
 import * as THREE from "./lib/three.module.min.js";
 import { OrbitControls } from "./lib/OrbitControls.js";
 import { earcut, union } from "./lib/geomlibs.js";
-import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, SETTINGS } from "./core.js?v=6";
+import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, SETTINGS } from "./core.js?v=7";
 
 const NOMINATIM = "https://nominatim.openstreetmap.org/search";
 const OVERPASS = [
@@ -412,7 +412,7 @@ const MAT = {
   "Context::Buildings::Lot-based estimate (no footprint data)": lam(0xf3d3a2),
   "Context::Buildings::Parts (3D detail)": lam(0xc8c8d0),
   "Context::Terrain": lam(0xe2ddd0),
-  "Context::Roads::Road surface": lam(0x9a9892),
+  "Context::Roads::Road surface": lam(0x9a9892, { polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }),
   "Context::Roads::Bridges": lam(0x85858f),
   "Context::Roads::Tunnels": lam(0x8c8cc8),
   "Context::Rail::At grade": lam(0xa08a78),

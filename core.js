@@ -498,12 +498,10 @@ export function processData(osm, cad, site, opts, libs, terrain = null, nswb = n
   }
   for (const poly of roadMerged) for (const r of poly) model.kerbs.push(drape(r, 0.08));
 
-  if (terrain) {
-    const { ground, road } = terrainMeshes(sitePt, opts.radius || 200, roadMerged, zAt);
-    addMesh("Context::Terrain", ground, { source: "NSW 5 m DEM (AHD)" });
-    addMesh("Context::Roads::Road surface", road, { note: "approximate road surface, on terrain" });
-  } else if (libs && libs.earcut) {
-    for (const poly of roadMerged) addMesh("Context::Roads::Road surface", flatMeshData(libs.earcut, poly, 0.02), { note: "approximate road surface" });
+  if (terrain) addMesh("Context::Terrain", terrainMesh(sitePt, opts.radius || 200, zAt), { source: "NSW 5 m DEM (AHD)" });
+  if (libs && libs.earcut) {
+    for (const poly of roadMerged) addMesh("Context::Roads::Road surface",
+      drapedPolygonMesh(libs.earcut, poly, zAt, terrain ? 4 : 1e9, terrain ? 0.06 : 0.02), { note: "approximate road surface" });
   }
 
   // ---- trees
@@ -605,35 +603,55 @@ function bridgePath(pts, layerN, zAt) {
   });
 }
 
-function terrainMeshes(sitePt, radius, roadMerged, zAt) {
+function terrainMesh(sitePt, radius, zAt) {
   const step = SETTINGS.TERRAIN_MESH_STEP_M, R = radius * 1.2;
   const n = Math.ceil((2 * R) / step) + 1;
   const x0 = sitePt[0] - R, y0 = sitePt[1] - R;
-  const ground = { v: [], f: [] }, road = { v: [], f: [] };
-  const gIdx = new Int32Array(n * n).fill(-1), rIdx = new Int32Array(n * n).fill(-1);
-  const polys = roadMerged.map((poly) => {
-    let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
-    for (const p of poly[0]) { minx = Math.min(minx, p[0]); miny = Math.min(miny, p[1]); maxx = Math.max(maxx, p[0]); maxy = Math.max(maxy, p[1]); }
-    return { poly, minx, miny, maxx, maxy };
-  });
-  const inRoad = (x, y) => polys.some((q) => x >= q.minx && x <= q.maxx && y >= q.miny && y <= q.maxy &&
-    pointInRing([x, y], q.poly[0]) && !q.poly.slice(1).some((h) => pointInRing([x, y], h)));
-  const vert = (mesh, map, i, j, lift) => {
+  const mesh = { v: [], f: [] }, idx = new Int32Array(n * n).fill(-1);
+  const vert = (i, j) => {
     const k = j * n + i;
-    if (map[k] < 0) {
-      const x = x0 + i * step, y = y0 + j * step;
-      map[k] = mesh.v.length / 3;
-      mesh.v.push(x, y, zAt(x, y) + lift);
-    }
-    return map[k];
+    if (idx[k] < 0) { const x = x0 + i * step, y = y0 + j * step; idx[k] = mesh.v.length / 3; mesh.v.push(x, y, zAt(x, y)); }
+    return idx[k];
   };
   for (let j = 0; j < n - 1; j++) for (let i = 0; i < n - 1; i++) {
     const cx = x0 + (i + 0.5) * step, cy = y0 + (j + 0.5) * step;
     if (Math.hypot(cx - sitePt[0], cy - sitePt[1]) > R) continue;
-    const [mesh, map, lift] = inRoad(cx, cy) ? [road, rIdx, 0.02] : [ground, gIdx, 0];
-    mesh.f.push([vert(mesh, map, i, j, lift), vert(mesh, map, i + 1, j, lift), vert(mesh, map, i + 1, j + 1, lift), vert(mesh, map, i, j + 1, lift)]);
+    mesh.f.push([vert(i, j), vert(i + 1, j), vert(i + 1, j + 1), vert(i, j + 1)]);
   }
-  return { ground, road };
+  return mesh;
+}
+
+// Exact polygon (with holes) triangulated, then subdivided so it follows the terrain smoothly.
+function drapedPolygonMesh(earcut, rings, zAt, maxEdge, lift) {
+  const flat = [], holes = [];
+  rings.forEach((r, i) => {
+    const pts = densify(r, Math.min(maxEdge, 1e6)).slice(0, -1);
+    if (i > 0) holes.push(flat.length / 2);
+    for (const p of pts) flat.push(p[0], p[1]);
+  });
+  const tri = earcut(flat, holes.length ? holes : null);
+  const xy = [];
+  for (let i = 0; i < flat.length; i += 2) xy.push([flat[i], flat[i + 1]]);
+  const mid = new Map();
+  const midpoint = (a, b) => {
+    const key = a < b ? a + "_" + b : b + "_" + a;
+    if (!mid.has(key)) { mid.set(key, xy.length); xy.push([(xy[a][0] + xy[b][0]) / 2, (xy[a][1] + xy[b][1]) / 2]); }
+    return mid.get(key);
+  };
+  const len = (a, b) => Math.hypot(xy[a][0] - xy[b][0], xy[a][1] - xy[b][1]);
+  const out = [], stack = [];
+  for (let i = 0; i < tri.length; i += 3) stack.push([tri[i], tri[i + 1], tri[i + 2], 0]);
+  while (stack.length) {
+    const [a, b, c, d] = stack.pop();
+    const la = len(b, c), lb = len(c, a), lc = len(a, b), L = Math.max(la, lb, lc);
+    if (L <= maxEdge || d > 14) { out.push([a, b, c]); continue; }
+    if (L === lc) { const m = midpoint(a, b); stack.push([a, m, c, d + 1], [m, b, c, d + 1]); }
+    else if (L === la) { const m = midpoint(b, c); stack.push([a, b, m, d + 1], [a, m, c, d + 1]); }
+    else { const m = midpoint(c, a); stack.push([a, b, m, d + 1], [m, b, c, d + 1]); }
+  }
+  const v = [];
+  for (const p of xy) v.push(p[0], p[1], zAt(p[0], p[1]) + lift);
+  return { v, f: out };
 }
 
 function flatMeshData(earcut, rings, z) {
