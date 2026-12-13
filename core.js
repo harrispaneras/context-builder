@@ -809,7 +809,11 @@ export function build3dm(rhino, model) {
   };
 
   for (const b of model.buildings) {
-    const geom = b.mesh ? toRhinoMesh(rhino, b.mesh) : rhino.Extrusion.create(curve3(b.ring.map((p) => [p[0], p[1], b.z0])), b.z1 - b.z0, true);
+    let geom;
+    if (b.mesh) {
+      const mesh = toRhinoMesh(rhino, b.mesh);
+      geom = (rhino.Brep.createFromMesh && rhino.Brep.createFromMesh(mesh, true)) || mesh;
+    } else geom = rhino.Extrusion.create(curve3(b.ring.map((p) => [p[0], p[1], b.z0])), b.z1 - b.z0, true);
     if (geom) objects.add(geom, attrs(b.layer, b.attrs));
   }
   for (const c of model.centrelines) objects.add(curve3(c.pts3), attrs("Context::Roads::Centrelines", c.attrs));
@@ -933,58 +937,106 @@ export function applyLidar(model, cloud, libs, log = () => {}) {
     const top = quantile(zs, 0.97);
     if (top - ground < 2 || top - ground > 350) continue;
 
-    // roof: first try clean roof forms (flat / skillion / gable) fitted to the points;
-    // complex roofs fall back to a smoothed 1 m surface
+    // simple massing: flat extrusion at the measured roof height, or a simple gable / skillion solid
     const fit = fitRoof(b.ring, roofPts.map((i) => [X[i], Y[i], cloud.z[i]]));
-    let roofZ, ridge = null, form;
-    if (fit) {
-      form = fit.form; ridge = fit.ridge;
-      roofZ = (x, y) => Math.min(Math.max(fit.z(x, y), ground + 2), top + 0.5);
-    } else {
-      form = "surface";
-      const cs = 1, W = Math.ceil((maxx - minx) / cs) + 1, H = Math.ceil((maxy - miny) / cs) + 1;
-      const cells = new Map();
-      for (const i of roofPts) {
-        const k = Math.floor((Y[i] - miny) / cs) * W + Math.floor((X[i] - minx) / cs);
-        let a = cells.get(k); if (!a) cells.set(k, (a = [])); a.push(cloud.z[i]);
-      }
-      let G = new Float32Array(W * H).fill(NaN);
-      for (const [k, a] of cells) { a.sort((p, q) => p - q); G[k] = a[Math.floor(0.85 * (a.length - 1))]; }
-      for (let pass = 0; pass < 8; pass++) {
-        let empty = 0; const C = G.slice();
-        for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
-          const k = j * W + i; if (!Number.isNaN(C[k])) continue;
-          let sum = 0, c = 0;
-          for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
-            const ii = i + di, jj = j + dj;
-            if (ii >= 0 && jj >= 0 && ii < W && jj < H && !Number.isNaN(C[jj * W + ii])) { sum += C[jj * W + ii]; c++; }
-          }
-          if (c) G[k] = sum / c; else empty++;
-        }
-        if (!empty) break;
-      }
-      G = median3(median3(G, W, H), W, H);
-      G = mean3(G, W, H);
-      const bil = (x, y) => {
-        let fx = (x - minx) / cs - 0.5, fy = (y - miny) / cs - 0.5;
-        fx = Math.min(Math.max(fx, 0), W - 1.001); fy = Math.min(Math.max(fy, 0), H - 1.001);
-        const i = Math.floor(fx), j = Math.floor(fy), u = fx - i, w = fy - j;
-        const g = (ii, jj) => { const v = G[Math.min(H - 1, jj) * W + Math.min(W - 1, ii)]; return Number.isNaN(v) ? top : v; };
-        return (1 - u) * (1 - w) * g(i, j) + u * (1 - w) * g(i + 1, j) + (1 - u) * w * g(i, j + 1) + u * w * g(i + 1, j + 1);
-      };
-      roofZ = (x, y) => Math.min(Math.max(bil(x, y), ground + 2), top + 0.5);
+    const ring = simplifyRing(b.ring, 0.3) || b.ring;
+    const z0 = ground - SETTINGS.BUILDING_EMBED_M;
+    let form, mesh = null, massTop;
+    if (fit && fit.form !== "flat") {
+      form = fit.form;
+      const roofZ = (x, y) => Math.min(Math.max(fit.z(x, y), ground + 2.4), top + 0.3);
+      mesh = simpleSolid(ring, z0, roofZ, fit.ridgeLine, libs);
+      massTop = top;
     }
-    const mesh = buildingMesh(b.ring, roofZ, ground - SETTINGS.BUILDING_EMBED_M, libs, { ridge, pullIn: form === "surface" ? 1 : 0, step: form === "surface" ? 1 : 2 });
-    if (!mesh) continue;
-    b.mesh = mesh;
-    b.z0 = ground - SETTINGS.BUILDING_EMBED_M; b.z1 = top; b.ground = ground;
+    if (!mesh) {
+      form = fit ? "flat" : "flat (complex roof averaged)";
+      massTop = fit ? fit.z(0, 0) : quantile(zs, 0.6);                    // complex roofs: a representative height
+      massTop = Math.min(Math.max(massTop, ground + 2.4), top);
+    }
+    b.ring = ring; b.mesh = mesh;
+    b.z0 = z0; b.z1 = massTop; b.ground = ground;
     b.attrs = { ...b.attrs, height_m: r2(top - ground), height_source: "LiDAR", ground_rl: r2(ground), top_rl: r2(top),
-      eave_rl: r2(quantile(zs, 0.15)), roof_form: form, lidar_points: roofPts.length, footprint_from: b.attrs.source || b.source };
+      eave_rl: r2(quantile(zs, 0.15)), mass_top_rl: r2(massTop), roof_form: form, lidar_points: roofPts.length, footprint_from: b.attrs.source || b.source };
     b.layer = LIDAR_LAYER; b.lidar = true; b.roofForm = form;
     measured++;
   }
   model.stats.Lidar = measured;
   return { measured, shift: [dx, dy], classified: hasBuildingClass };
+}
+
+// Douglas-Peucker on a closed ring, then drop near-collinear points. Returns closed CCW ring.
+function simplifyRing(ring, tol) {
+  const pts = ring.slice(0, -1);
+  if (pts.length <= 4) return ring;
+  const dp = (a, b, idx) => {
+    let dmax = 0, k = -1;
+    const [x1, y1] = pts[a], [x2, y2] = pts[b], L = Math.hypot(x2 - x1, y2 - y1) || 1e-9;
+    for (let i = a + 1; i < b; i++) {
+      const d = Math.abs((x2 - x1) * (y1 - pts[i][1]) - (x1 - pts[i][0]) * (y2 - y1)) / L;
+      if (d > dmax) { dmax = d; k = i; }
+    }
+    if (dmax > tol) { dp(a, k, idx); idx.push(k); dp(k, b, idx); }
+  };
+  // split at the point farthest from the first so the ring has two anchors
+  let far = 1, fd = 0;
+  for (let i = 1; i < pts.length; i++) { const d = Math.hypot(pts[i][0] - pts[0][0], pts[i][1] - pts[0][1]); if (d > fd) { fd = d; far = i; } }
+  const keep = [0]; dp(0, far, keep); keep.push(far);
+  const ext = pts.concat([pts[0]]), idx2 = [];
+  const dp2 = (a, b) => {
+    let dmax = 0, k = -1;
+    const [x1, y1] = ext[a], [x2, y2] = ext[b], L = Math.hypot(x2 - x1, y2 - y1) || 1e-9;
+    for (let i = a + 1; i < b; i++) {
+      const d = Math.abs((x2 - x1) * (y1 - ext[i][1]) - (x1 - ext[i][0]) * (y2 - y1)) / L;
+      if (d > dmax) { dmax = d; k = i; }
+    }
+    if (dmax > tol) { dp2(a, k); idx2.push(k); dp2(k, b); }
+  };
+  dp2(far, pts.length);
+  const order = [...new Set(keep.concat(idx2))].sort((a, b) => a - b);
+  const out = order.map((i) => pts[i]);
+  if (out.length < 3) return null;
+  return cleanRing(out);
+}
+
+// Closed low-poly solid: walls are vertical planar quads, roof is one plane (skillion) or two (gable),
+// split exactly along the ridge. Returns mesh data {v, f}; exported to Rhino as a closed polysurface.
+function simpleSolid(ring, z0, roofZ, ridgeLine, libs) {
+  let pts = ring.slice(0, -1);
+  if (ridgeLine) {                                       // insert ridge crossings into the outline
+    const { p, d } = ridgeLine, side = (q) => (q[0] - p[0]) * d[1] - (q[1] - p[1]) * d[0];
+    const out = [];
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[i], b = pts[(i + 1) % pts.length], sa = side(a), sb = side(b);
+      out.push(a);
+      if ((sa > 0.01 && sb < -0.01) || (sa < -0.01 && sb > 0.01)) {
+        const t = sa / (sa - sb); out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, "ridge"]);
+      }
+    }
+    pts = out;
+  }
+  const n = pts.length;
+  const v = [], f = [];
+  for (const q of pts) v.push(q[0], q[1], z0);                         // 0..n-1 bottom
+  for (const q of pts) v.push(q[0], q[1], roofZ(q[0], q[1]));          // n..2n-1 top
+  for (let i = 0; i < n; i++) { const j = (i + 1) % n; f.push([i, j, n + j, n + i]); }   // walls
+  const tri = (ids, flip) => {
+    const t = libs.earcut(ids.flatMap((k) => [pts[k][0], pts[k][1]]));
+    for (let k = 0; k < t.length; k += 3) f.push(flip ? [ids[t[k]], ids[t[k + 2]], ids[t[k + 1]]] : [ids[t[k]], ids[t[k + 1]], ids[t[k + 2]]]);
+  };
+  tri([...Array(n).keys()], true);                                       // floor
+  if (!ridgeLine) tri([...Array(n).keys()].map((k) => n + k), false);    // one roof plane
+  else {
+    const { p, d } = ridgeLine, side = (q) => (q[0] - p[0]) * d[1] - (q[1] - p[1]) * d[0];
+    for (const sgn of [1, -1]) {
+      const ids = [];
+      for (let k = 0; k < n; k++) if (pts[k][2] === "ridge" || side(pts[k]) * sgn >= -0.01) ids.push(n + k);
+      if (ids.length >= 3) {
+        const t = libs.earcut(ids.flatMap((k) => [pts[k - n][0], pts[k - n][1]]));
+        for (let k = 0; k < t.length; k += 3) f.push([ids[t[k]], ids[t[k + 1]], ids[t[k + 2]]]);
+      }
+    }
+  }
+  return { v, f };
 }
 
 // Fit simple roof forms in the footprint's own axes. Returns {form, z(x,y), ridge} or null.
@@ -1025,12 +1077,12 @@ function fitRoof(ring, pts) {
   const win = cands[0];
   if (!win || win.rms > 0.3) return null;
   const z = (x, y) => win.f(U(x, y), Vv(x, y));
-  let ridge = null;
+  let ridgeLine = null;
   if (win.form === "gable") {
-    const big = 500, toXY = (u, v) => [c[0] + u * ax - v * ay, c[1] + u * ay + v * ax];
-    ridge = win.along ? [toXY(-big, win.m0), toXY(big, win.m0)] : [toXY(win.m0, -big), toXY(win.m0, big)];
+    const toXY = (u, v) => [c[0] + u * ax - v * ay, c[1] + u * ay + v * ax];
+    ridgeLine = win.along ? { p: toXY(0, win.m0), d: [ax, ay] } : { p: toXY(win.m0, 0), d: [-ay, ax] };
   }
-  return { form: win.form, z, ridge, rms: win.rms };
+  return { form: win.form, z, ridgeLine, rms: win.rms };
 }
 // least squares via normal equations (small systems)
 function lsq(A, b) {
