@@ -1,7 +1,7 @@
 // Context Builder - web app (v2)
 import * as THREE from "./lib/three.module.min.js";
 import { OrbitControls } from "./lib/OrbitControls.js";
-import { earcut, union, intersection, difference, Delaunator } from "./lib/geomlibs.js";
+import { earcut, union, intersection, difference, Delaunator } from "./lib/geomlibs.js?v=15";
 import { readPoints, parseHeader } from "./lidar.js?v=15";
 import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, applyLidar, LIDAR_LAYER, SETTINGS } from "./core.js?v=15";
 
