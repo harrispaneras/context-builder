@@ -1,15 +1,18 @@
-// Context Builder - web app
+// Context Builder - web app (v2)
 import * as THREE from "./lib/three.module.min.js";
 import { OrbitControls } from "./lib/OrbitControls.js";
 import { earcut, union } from "./lib/geomlibs.js";
-import { processData, build3dm, buildingHeights, llToMga, SETTINGS } from "./core.js";
+import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, SETTINGS } from "./core.js";
 
 const NOMINATIM = "https://nominatim.openstreetmap.org/search";
 const OVERPASS = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter"];
-const CADASTRE = "https://maps.six.nsw.gov.au/arcgis/rest/services/public/NSW_Cadastre/MapServer/9/query";
+const SIX = ["https://maps.six.nsw.gov.au", "https://maps1.six.nsw.gov.au"];
+const CADASTRE = "/arcgis/rest/services/public/NSW_Cadastre/MapServer/9/query";
+const NSW_BUILDINGS = "/arcgis/rest/services/sixmaps/LPIMap/MapServer/66/query";
+const DEM = "/arcgis/rest/services/public/NSW_5M_Elevation/ImageServer/getSamples";
 
 const $ = (id) => document.getElementById(id);
-const state = { site: null, radius: 200, mode: "Offset", osm: null, cad: null, model: null };
+const state = { site: null, radius: 200, mode: "Offset", osm: null, cad: null, nswb: null, terrain: null, model: null };
 
 // ------------------------------------------------------------------ logging
 function log(msg, err = false) {
@@ -25,10 +28,18 @@ const busy = (on, text = "Working…") => { $("busy").textContent = text; $("bus
 
 // ---------------------------------------------------------------------- map
 const map = L.map("map", { zoomControl: true }).setView([-33.8688, 151.2093], 15);
-L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-  maxZoom: 20, maxNativeZoom: 19, attribution: "© OpenStreetMap contributors",
-}).addTo(map);
-let marker = null, circle = null, overlay = L.layerGroup().addTo(map);
+const basemaps = {
+  "Street map": L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 20, maxNativeZoom: 19, attribution: "© OpenStreetMap contributors" }),
+  "NSW aerial": L.tileLayer("https://maps.six.nsw.gov.au/arcgis/rest/services/public/NSW_Imagery/MapServer/tile/{z}/{y}/{x}", {
+    maxZoom: 21, maxNativeZoom: 20, attribution: "Imagery © NSW Spatial Services" }),
+  "World aerial (Esri)": L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", {
+    maxZoom: 20, maxNativeZoom: 19, attribution: "Imagery © Esri, Maxar, Earthstar Geographics" }),
+};
+basemaps["Street map"].addTo(map);
+const overlay = L.layerGroup().addTo(map);
+L.control.layers(basemaps, { "Built context": overlay }, { position: "topright" }).addTo(map);
+let marker = null, circle = null;
 
 function setSite(lat, lon, label) {
   state.site = { lat, lon, label: label || `${lat.toFixed(6)}, ${lon.toFixed(6)}` };
@@ -46,10 +57,17 @@ function setSite(lat, lon, label) {
     `<div><span>Easting</span><span>${e.toFixed(2)}</span></div>` +
     `<div><span>Northing</span><span>${n.toFixed(2)}</span></div>` +
     `<div><span>Zone</span><span>MGA ${SETTINGS.MGA_ZONE} (GDA2020)</span></div>`;
+  const ll = `${lat.toFixed(6)},${lon.toFixed(6)}`;
+  $("refLinks").innerHTML = [
+    ["Google Maps", `https://www.google.com/maps/search/?api=1&query=${ll}`],
+    ["Street View", `https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${ll}`],
+    ["Google Earth", `https://earth.google.com/web/@${lat},${lon},60a,600d,35y,0h,55t,0r`],
+    ["NSW Planning Portal", `https://www.planningportal.nsw.gov.au/spatialviewer/#/find-a-property/address`],
+    ["SIX Maps", `https://maps.six.nsw.gov.au/?search=${ll}`],
+  ].map(([t, u]) => `<a href="${u}" target="_blank" rel="noopener">${t} ↗</a>`).join("");
   $("build").disabled = false;
   invalidate();
 }
-
 map.on("click", (ev) => setSite(ev.latlng.lat, ev.latlng.lng));
 
 // ------------------------------------------------------------------- inputs
@@ -65,10 +83,11 @@ $("mode").addEventListener("click", (e) => {
   if (state.osm) rebuildModel();
 });
 document.querySelectorAll(".checks input").forEach((c) => c.addEventListener("change", () => state.model && renderPreview()));
+$("xray").addEventListener("change", () => state.model && renderPreview());
 const include = () => Object.fromEntries([...document.querySelectorAll(".checks input")].map((c) => [c.dataset.k, c.checked]));
 
 function invalidate() {
-  state.osm = state.cad = state.model = null;
+  state.osm = state.cad = state.nswb = state.terrain = state.model = null;
   overlay.clearLayers();
   $("download").disabled = true; $("statsBox").hidden = true; $("legend").hidden = true;
 }
@@ -93,6 +112,20 @@ $("find").addEventListener("click", find);
 $("addr").addEventListener("keydown", (e) => e.key === "Enter" && find());
 
 // -------------------------------------------------------------------- fetch
+async function sixFetch(path, params, method = "GET") {
+  let last;
+  for (const host of SIX) {
+    try {
+      const body = new URLSearchParams(params);
+      const resp = method === "POST" ? await fetch(host + path, { method, body }) : await fetch(host + path + "?" + body);
+      const json = await resp.json();
+      if (json.error) throw new Error(json.error.message || "service error");
+      return json;
+    } catch (e) { last = e; }
+  }
+  throw last;
+}
+
 async function fetchOsm({ lat, lon }, radius) {
   const r = Math.round(radius), rr = Math.round(radius * 1.25);
   const q = `[out:json][timeout:120];
@@ -101,7 +134,7 @@ async function fetchOsm({ lat, lon }, radius) {
   relation["building"](around:${r},${lat},${lon});
   way["building:part"](around:${r},${lat},${lon});
   way["highway"](around:${rr},${lat},${lon});
-  way["railway"~"rail|light_rail|tram|subway"](around:${rr},${lat},${lon});
+  way["railway"~"^(rail|light_rail|tram|subway|narrow_gauge|monorail|funicular)$"](around:${rr},${lat},${lon});
   node["natural"="tree"](around:${r},${lat},${lon});
 );
 out body geom;`;
@@ -116,29 +149,59 @@ out body geom;`;
   throw new Error("OpenStreetMap request failed: " + last.message);
 }
 
-async function fetchCadastre({ lat, lon }, radius) {
+function envelope({ lat, lon }, radius) {
   const dlat = radius / 111320, dlon = radius / (111320 * Math.cos(lat * Math.PI / 180));
-  const url = CADASTRE + "?" + new URLSearchParams({
-    geometry: [lon - dlon, lat - dlat, lon + dlon, lat + dlat].join(","),
-    geometryType: "esriGeometryEnvelope", inSR: 4326, outSR: 4326,
-    spatialRel: "esriSpatialRelIntersects", outFields: "*", returnGeometry: "true", f: "json",
-  });
-  const res = await (await fetch(url)).json();
-  if (res.error) throw new Error(res.error.message || "cadastre error");
-  return res;
+  return [lon - dlon, lat - dlat, lon + dlon, lat + dlat].join(",");
+}
+const fetchCadastre = (site, radius) => sixFetch(CADASTRE, {
+  geometry: envelope(site, radius), geometryType: "esriGeometryEnvelope", inSR: 4326, outSR: 4326,
+  spatialRel: "esriSpatialRelIntersects", outFields: "*", returnGeometry: "true", f: "json" });
+const fetchNswBuildings = (site, radius) => sixFetch(NSW_BUILDINGS, {
+  geometry: envelope(site, radius), geometryType: "esriGeometryEnvelope", inSR: 4326, outSR: 4326,
+  spatialRel: "esriSpatialRelIntersects", outFields: "generalname", returnGeometry: "true", f: "json" });
+
+async function fetchTerrain(site, radius) {
+  const plan = terrainSamplePlan(site, radius);
+  const values = new Array(plan.points.length).fill(null);
+  const BATCH = 800, batches = [];
+  for (let s = 0; s < plan.points.length; s += BATCH) batches.push(s);
+  let done = 0;
+  const worker = async () => {
+    while (batches.length) {
+      const s = batches.shift();
+      const pts = plan.points.slice(s, s + BATCH);
+      const res = await sixFetch(DEM, {
+        geometry: JSON.stringify({ points: pts, spatialReference: { wkid: 4326 } }),
+        geometryType: "esriGeometryMultipoint", returnFirstValueOnly: "true",
+        interpolation: "RSP_BilinearInterpolation", f: "json" }, "POST");
+      for (const smp of res.samples || []) {
+        const v = parseFloat(smp.value);
+        if (Number.isFinite(v) && v > -100 && v < 3000) values[s + smp.locationId] = v;
+      }
+      done++; busy(true, `Downloading terrain… ${Math.round(100 * done / Math.ceil(plan.points.length / BATCH))}%`);
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  const t = makeTerrain(plan, values);
+  if (!t) throw new Error("no elevation values returned");
+  return t;
 }
 
 async function build() {
   if (!state.site) return;
   busy(true, "Downloading map data…");
   log(`Building ${state.radius} m around ${state.site.label.split(",")[0]}…`);
+  const soft = (name, p) => p.catch((e) => { log(`  ${name} skipped: ${e.message}`, true); return null; });
   try {
-    const [osm, cad] = await Promise.all([
+    const [osm, cad, nswb, terrain] = await Promise.all([
       fetchOsm(state.site, state.radius),
-      fetchCadastre(state.site, state.radius).catch((e) => { log("  Lot boundaries skipped: " + e.message, true); return null; }),
+      soft("Lot boundaries", fetchCadastre(state.site, state.radius)),
+      soft("NSW building outlines", fetchNswBuildings(state.site, state.radius)),
+      soft("Terrain", fetchTerrain(state.site, state.radius)),
     ]);
-    state.osm = osm; state.cad = cad;
-    log(`  OpenStreetMap: ${osm.elements.length} features` + (cad ? ` · Lots: ${cad.features?.length || 0}` : ""));
+    Object.assign(state, { osm, cad, nswb, terrain });
+    log(`  OpenStreetMap: ${osm.elements.length} features` + (cad ? ` · Lots: ${cad.features?.length || 0}` : "") +
+      (nswb ? ` · NSW outlines: ${nswb.features?.length || 0}` : "") + (terrain ? ` · Terrain: ${terrain.nx}×${terrain.ny} @ ${terrain.step} m` : ""));
     rebuildModel();
     drawOverlay();
     $("download").disabled = false;
@@ -148,8 +211,9 @@ async function build() {
 $("build").addEventListener("click", build);
 
 function rebuildModel() {
-  state.model = processData(state.osm, state.cad, state.site, { mode: state.mode }, { union });
-  (state.model.warnings || []).forEach((w) => log("  " + w, true));
+  state.model = processData(state.osm, state.cad, state.site, { mode: state.mode, radius: state.radius },
+    { union, earcut }, state.terrain, state.nswb);
+  state.model.warnings.forEach((w) => log("  " + w, true));
   showStats();
   renderPreview();
 }
@@ -160,8 +224,11 @@ function showStats() {
     ['<span class="sw" style="background:var(--tag)"></span>Buildings, height tagged', s.Tagged],
     ['<span class="sw" style="background:var(--lev)"></span>Buildings, from levels', s.FromLevels],
     ['<span class="sw" style="background:var(--est)"></span>Buildings, estimated', s.Estimated],
-    ["3D building parts", s.parts], ["Roads", s.roads], ["Footpaths", s.paths],
-    ["Trees", s.trees], ["Lots", s.lots], ["Site lot", state.model.siteLot || "not found"],
+    ['<span class="sw" style="background:var(--nsw)"></span>Extra NSW outlines', s.NSW],
+    ["3D building parts", s.parts], ["Roads", s.roads], ["Footpaths", s.paths], ["Rail lines", s.rail],
+    ["Tunnels (tubes)", s.tunnels], ["Bridges", s.bridges], ["Trees", s.trees], ["Lots", s.lots],
+    ["Site lot", state.model.siteLot || "not found"],
+    ["Ground at site", m.hasTerrain ? `RL ${m.siteZ.toFixed(1)} AHD` : "flat (no terrain)"],
   ];
   if (m.mode === "Offset") rows.push(["Model 0,0 = E", m.baseE.toFixed(0)], ["Model 0,0 = N", m.baseN.toFixed(0)]);
   $("stats").innerHTML = rows.map(([a, b]) => `<span>${a}</span><span>${b}</span>`).join("");
@@ -174,10 +241,13 @@ function drawOverlay() {
   for (const el of state.osm.elements) {
     const t = el.tags || {};
     if (el.type === "way" && el.geometry && t.building) {
-      const src = buildingHeights(t).source;
-      L.polygon(el.geometry.map((g) => [g.lat, g.lon]), { color: col[src], weight: 1, fillOpacity: 0.45 })
-        .bindTooltip(`${t.name || t.building} · ${buildingHeights(t).top.toFixed(1)} m (${src})`)
-        .addTo(overlay);
+      const h = buildingHeights(t);
+      L.polygon(el.geometry.map((g) => [g.lat, g.lon]), { color: col[h.source], weight: 1, fillOpacity: 0.45 })
+        .bindTooltip(`${t.name || t.building} · ${h.top.toFixed(1)} m (${h.source})`).addTo(overlay);
+    }
+    if (el.type === "way" && el.geometry && t.railway && (t.tunnel === "yes" || t.railway === "subway")) {
+      L.polyline(el.geometry.map((g) => [g.lat, g.lon]), { color: "#aa4444", weight: 3, dashArray: "6 6" })
+        .bindTooltip(`${t.name || t.railway} (tunnel)`).addTo(overlay);
     }
   }
   if (state.cad?.features) for (const f of state.cad.features)
@@ -212,62 +282,89 @@ function resize() {
   renderer.setSize(w, h); camera.aspect = w / h; camera.updateProjectionMatrix();
 }
 
+const lam = (color, extra = {}) => new THREE.MeshLambertMaterial({ color, side: THREE.DoubleSide, ...extra });
 const MAT = {
-  "Context::Buildings::Height tagged": new THREE.MeshLambertMaterial({ color: 0xbdbcb6 }),
-  "Context::Buildings::Height from levels": new THREE.MeshLambertMaterial({ color: 0xd8d7d1 }),
-  "Context::Buildings::Height estimated": new THREE.MeshLambertMaterial({ color: 0xf0b674 }),
-  "Context::Buildings::Parts (3D detail)": new THREE.MeshLambertMaterial({ color: 0xc8c8d0 }),
-  road: new THREE.MeshLambertMaterial({ color: 0x9a9892, side: THREE.DoubleSide }),
-  tree: new THREE.MeshLambertMaterial({ color: 0x86a876 }),
+  "Context::Buildings::Height tagged": lam(0xbdbcb6),
+  "Context::Buildings::Height from levels": lam(0xd8d7d1),
+  "Context::Buildings::Height estimated": lam(0xf0b674),
+  "Context::Buildings::NSW footprint, height estimated": lam(0xe09468),
+  "Context::Buildings::Parts (3D detail)": lam(0xc8c8d0),
+  "Context::Terrain": lam(0xe2ddd0),
+  "Context::Roads::Road surface": lam(0x9a9892),
+  "Context::Roads::Bridges": lam(0x85858f),
+  "Context::Roads::Tunnels": lam(0x8c8cc8),
+  "Context::Rail::At grade": lam(0xa08a78),
+  "Context::Rail::Bridges": lam(0x8a6a5e),
+  "Context::Rail::Tunnels": lam(0xc85a5a),
+  tree: lam(0x86a876),
   edge: new THREE.LineBasicMaterial({ color: 0x3a3936 }),
   lot: new THREE.LineBasicMaterial({ color: 0x3c6ec8 }),
   site: new THREE.LineBasicMaterial({ color: 0xd2452b }),
   path: new THREE.LineBasicMaterial({ color: 0x9a8566 }),
+  kerb: new THREE.LineBasicMaterial({ color: 0x555550 }),
 };
+const groupOf = (layer) =>
+  layer.includes("Buildings") ? "buildings" : layer.includes("Terrain") ? "terrain" :
+  layer.includes("Rail") ? "rail" : layer.includes("Roads") ? "roads" : "other";
 
-function shapeFrom(rings, o) {
-  const sh = new THREE.Shape(rings[0].slice(0, -1).map((p) => new THREE.Vector2(p[0] - o[0], p[1] - o[1])));
-  for (const h of rings.slice(1)) sh.holes.push(new THREE.Path(h.slice(0, -1).map((p) => new THREE.Vector2(p[0] - o[0], p[1] - o[1]))));
-  return sh;
+function meshGeometry(data, o) {
+  const pos = new Float32Array(data.v.length);
+  for (let i = 0; i < data.v.length; i += 3) { pos[i] = data.v[i] - o[0]; pos[i + 1] = data.v[i + 1] - o[1]; pos[i + 2] = data.v[i + 2] - o[2]; }
+  const index = [];
+  for (const f of data.f) { index.push(f[0], f[1], f[2]); if (f.length === 4) index.push(f[0], f[2], f[3]); }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  g.setIndex(index); g.computeVertexNormals();
+  return g;
 }
-const line = (pts, o, z, mat, closed = false) => {
-  const g = new THREE.BufferGeometry().setFromPoints(pts.map((p) => new THREE.Vector3(p[0] - o[0], p[1] - o[1], z)));
+const line3 = (pts3, o, mat, closed = false) => {
+  const g = new THREE.BufferGeometry().setFromPoints(pts3.map((p) => new THREE.Vector3(p[0] - o[0], p[1] - o[1], (p[2] || 0) - o[2])));
   return closed ? new THREE.LineLoop(g, mat) : new THREE.Line(g, mat);
 };
 
 function renderPreview() {
   if (!renderer) initThree();
-  group.traverse((o) => o.geometry && o.geometry.dispose());
+  group.traverse((x) => x.geometry && x.geometry.dispose());
   group.clear();
-  const m = state.model, o = m.meta.site, inc = include();
+  const m = state.model, inc = include();
+  const o = [m.meta.site[0], m.meta.site[1], m.meta.siteZ];
+  const xray = $("xray").checked;
+  MAT["Context::Terrain"].transparent = MAT["Context::Roads::Road surface"].transparent = xray;
+  MAT["Context::Terrain"].opacity = MAT["Context::Roads::Road surface"].opacity = xray ? 0.35 : 1;
+  MAT["Context::Terrain"].depthWrite = MAT["Context::Roads::Road surface"].depthWrite = !xray;
+
   if (inc.buildings) for (const b of m.buildings) {
     if (b.hasParts) continue;
-    const geo = new THREE.ExtrudeGeometry(shapeFrom([b.ring], o), { depth: b.top - b.base, bevelEnabled: false });
+    const shape = new THREE.Shape(b.ring.slice(0, -1).map((p) => new THREE.Vector2(p[0] - o[0], p[1] - o[1])));
+    const geo = new THREE.ExtrudeGeometry(shape, { depth: b.z1 - b.z0, bevelEnabled: false });
     const mesh = new THREE.Mesh(geo, MAT[b.layer] || MAT["Context::Buildings::Height tagged"]);
-    mesh.position.z = b.base;
-    group.add(mesh);
+    mesh.position.z = b.z0 - o[2]; group.add(mesh);
     const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geo, 20), MAT.edge);
-    edges.position.z = b.base; group.add(edges);
+    edges.position.z = b.z0 - o[2]; group.add(edges);
+  }
+  for (const mm of m.meshes) {
+    const g = groupOf(mm.layer);
+    if ((g === "roads" && !inc.roads) || (g === "rail" && !inc.rail) || (g === "terrain" && !inc.terrain)) continue;
+    const mesh = new THREE.Mesh(meshGeometry(mm.mesh, o), MAT[mm.layer] || MAT["Context::Terrain"]);
+    if (g === "terrain" || mm.layer.endsWith("Road surface")) mesh.renderOrder = 2;
+    group.add(mesh);
   }
   if (inc.roads) {
-    for (const rings of m.roadSurface) {
-      const mesh = new THREE.Mesh(new THREE.ShapeGeometry(shapeFrom(rings, o)), MAT.road);
-      mesh.position.z = 0.02; group.add(mesh);
-    }
-    for (const p of m.paths) group.add(line(p.pts, o, 0.05, MAT.path));
+    for (const p of m.paths) group.add(line3(p.pts3, o, MAT.path));
+    for (const k of m.kerbs) group.add(line3(k, o, MAT.kerb));
   }
   if (inc.trees) for (const t of m.trees) {
     const s = new THREE.Mesh(new THREE.SphereGeometry(t.r, 10, 8), MAT.tree);
-    s.position.set(t.pt[0] - o[0], t.pt[1] - o[1], Math.max((t.h || 7) - t.r, t.r));
+    s.position.set(t.pt[0] - o[0], t.pt[1] - o[1], t.pt[2] - o[2] + Math.max((t.h || 7) - t.r, t.r));
     group.add(s);
   }
-  if (inc.lots) for (const l of m.lots) group.add(line(l.ring, o, 0.08, l.isSite ? MAT.site : MAT.lot, true));
+  if (inc.lots) for (const l of m.lots) group.add(line3(l.pts3, o, l.isSite ? MAT.site : MAT.lot));
   const pin = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, 60)]);
   group.add(new THREE.Line(pin, MAT.site));
-  // ground
-  const ground = new THREE.Mesh(new THREE.CircleGeometry(state.radius * 1.3, 64), new THREE.MeshLambertMaterial({ color: 0xe2e0d9 }));
-  ground.position.z = -0.05; group.add(ground);
-
+  if (!m.meta.hasTerrain || !inc.terrain) {
+    const ground = new THREE.Mesh(new THREE.CircleGeometry(state.radius * 1.3, 64), lam(0xe2e0d9, { transparent: xray, opacity: xray ? 0.35 : 1 }));
+    ground.position.z = -0.05; group.add(ground);
+  }
   const R = state.radius;
   camera.position.set(-R * 1.1, -R * 1.6, R * 1.2);
   controls.target.set(0, 0, 0);
@@ -280,6 +377,7 @@ document.querySelectorAll(".tabs button").forEach((b) => b.addEventListener("cli
   const v = b.dataset.view;
   $("map").style.display = v === "map" ? "block" : "none";
   $("three").style.display = v === "three" ? "block" : "none";
+  $("xrayBox").style.display = v === "three" ? "flex" : "none";
   if (v === "map") map.invalidateSize();
   else { if (!renderer) initThree(); resize(); }
 }));
@@ -293,22 +391,24 @@ async function download() {
     rhinoPromise ||= import("./lib/rhino3dm.module.min.js").then((mod) => mod.default());
     const rhino = await rhinoPromise;
     const inc = include(), m = state.model;
+    const keepMesh = (mm) => { const g = groupOf(mm.layer); return !((g === "roads" && !inc.roads) || (g === "rail" && !inc.rail) || (g === "terrain" && !inc.terrain)); };
     const filtered = {
       ...m,
       buildings: inc.buildings ? m.buildings : [],
-      centrelines: inc.roads ? m.centrelines : [], paths: inc.roads ? m.paths : [],
-      rail: inc.roads ? m.rail : [], kerbs: inc.roads ? m.kerbs : [], roadSurface: inc.roads ? m.roadSurface : [],
+      centrelines: inc.roads ? m.centrelines : [], paths: inc.roads ? m.paths : [], kerbs: inc.roads ? m.kerbs : [],
+      railLines: inc.rail ? m.railLines : [], meshes: m.meshes.filter(keepMesh),
       trees: inc.trees ? m.trees : [], lots: inc.lots ? m.lots : [],
     };
-    const { bytes } = build3dm(rhino, filtered, earcut);
+    const { bytes } = build3dm(rhino, filtered);
     const name = (m.meta.label.split(",").slice(0, 2).join(" ").replace(/[^A-Za-z0-9 _-]/g, "").trim().replace(/\s+/g, "_") || "site")
       + `_${state.radius}m_${m.meta.mode === "Offset" ? "MGA56-offset" : "MGA56"}.3dm`;
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
     a.download = name; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-    log("Saved " + name);
-    if (m.meta.mode === "Offset") log(`  In Revit, set Survey Point to E ${m.meta.baseE.toFixed(0)}, N ${m.meta.baseN.toFixed(0)}`);
+    log(`Saved ${name} (${(bytes.length / 1e6).toFixed(1)} MB)`);
+    if (m.meta.mode === "Offset") log(`  In Revit, set Survey Point to E ${m.meta.baseE.toFixed(0)}, N ${m.meta.baseN.toFixed(0)}` +
+      (m.meta.hasTerrain ? ", elevation 0 (heights are AHD)" : ""));
   } catch (e) { log("Download failed: " + e.message, true); console.error(e); }
   busy(false);
 }

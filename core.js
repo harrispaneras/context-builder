@@ -1,6 +1,6 @@
-// Context Builder core - shared logic for the web app (and testable in Node).
-// Projection (GDA2020 MGA), OSM/cadastre parsing, height rules, road outlines,
-// and .3dm writing with rhino3dm.
+// Context Builder core v2 - shared logic for the web app (testable in Node).
+// Projection (GDA2020 MGA), terrain (NSW DEM), OSM/NSW parsing, height rules,
+// roads/rail incl. tunnels and bridges, and .3dm writing with rhino3dm.
 
 export const SETTINGS = {
   MGA_ZONE: 56,
@@ -9,6 +9,15 @@ export const SETTINGS = {
   FALLBACK_LEVELS: 2,
   TREE_CROWN_DIAMETER_M: 6,
   LANE_WIDTH_M: 3.3,
+  TERRAIN_MESH_STEP_M: 3,      // terrain mesh resolution (interpolated from DEM)
+  DRAPE_STEP_M: 3,             // curves are densified to this before draping
+  BUILDING_EMBED_M: 0.3,       // buildings start this far below lowest ground
+  TUNNEL_DEPTH_PER_LAYER_M: 12,// tunnel centre depth below smoothed ground, per OSM layer
+  TUNNEL_MIN_DEPTH_M: 10,
+  RAIL_TUNNEL_RADIUS_M: 3.5,
+  ROAD_TUNNEL_EXTRA_M: 1.0,    // road tunnel radius = width/2 + this
+  BRIDGE_CLEARANCE_M: 6,       // fallback deck height above ground per bridge layer
+  TRACK_WIDTH_M: 3.2,          // at-grade rail corridor width per track
 };
 
 export const DEFAULT_LEVELS = {
@@ -17,7 +26,6 @@ export const DEFAULT_LEVELS = {
   commercial: 3, retail: 2, office: 5, industrial: 2, warehouse: 2,
   school: 2, church: 2, hospital: 4, university: 4, hotel: 6,
 };
-
 export const ROAD_WIDTHS = {
   motorway: 14, trunk: 12, primary: 11, secondary: 9.5, tertiary: 8,
   unclassified: 6.5, residential: 7, living_street: 5.5, service: 4,
@@ -25,18 +33,19 @@ export const ROAD_WIDTHS = {
   tertiary_link: 5.5, busway: 7, road: 6.5,
 };
 export const PATH_WIDTHS = {
-  footway: 2, pedestrian: 4, path: 1.5, cycleway: 2, steps: 1.5,
-  bridleway: 2, track: 3,
+  footway: 2, pedestrian: 4, path: 1.5, cycleway: 2, steps: 1.5, bridleway: 2, track: 3,
 };
+export const RAIL_TYPES = new Set(["rail", "light_rail", "tram", "subway", "narrow_gauge", "monorail", "funicular"]);
 
-// Layer tree: [path, [r,g,b]]
 export const LAYERS = [
   ["Context", [0, 0, 0]],
   ["Context::Site", [220, 40, 40]],
+  ["Context::Terrain", [205, 200, 185]],
   ["Context::Buildings", [120, 120, 120]],
   ["Context::Buildings::Height tagged", [120, 120, 120]],
   ["Context::Buildings::Height from levels", [160, 160, 160]],
   ["Context::Buildings::Height estimated", [230, 150, 60]],
+  ["Context::Buildings::NSW footprint, height estimated", [215, 120, 70]],
   ["Context::Buildings::Parts (3D detail)", [140, 140, 150]],
   ["Context::Buildings::Outlines replaced by parts", [200, 200, 200]],
   ["Context::Roads", [90, 90, 90]],
@@ -44,27 +53,40 @@ export const LAYERS = [
   ["Context::Roads::Kerb lines", [70, 70, 70]],
   ["Context::Roads::Road surface", [110, 110, 110]],
   ["Context::Roads::Footpaths", [150, 130, 100]],
-  ["Context::Roads::Rail", [110, 60, 60]],
+  ["Context::Roads::Bridges", [95, 95, 105]],
+  ["Context::Roads::Tunnels", [120, 120, 170]],
+  ["Context::Rail", [110, 60, 60]],
+  ["Context::Rail::Centrelines", [110, 60, 60]],
+  ["Context::Rail::At grade", [140, 110, 95]],
+  ["Context::Rail::Bridges", [120, 80, 70]],
+  ["Context::Rail::Tunnels", [170, 80, 80]],
   ["Context::Trees", [80, 150, 80]],
   ["Context::Lots", [60, 110, 200]],
   ["Context::Lots::Cadastre", [60, 110, 200]],
   ["Context::Lots::Site lot", [220, 40, 40]],
 ];
-export const HIDDEN_LAYERS = new Set(["Context::Buildings::Outlines replaced by parts"]);
+export const HIDDEN_LAYERS = new Set(["Context::Buildings::Outlines replaced by parts", "Context::Roads::Centrelines", "Context::Rail::Centrelines"]);
 
 // ---------------------------------------------------------------- projection
+const GRS = (() => {
+  const a = 6378137.0, f = 1 / 298.257222101, n = f / (2 - f);
+  return {
+    e: Math.sqrt(f * (2 - f)), k0: 0.9996,
+    A: a / (1 + n) * (1 + n ** 2 / 4 + n ** 4 / 64),
+    al: [n / 2 - 2 * n ** 2 / 3 + 5 * n ** 3 / 16 + 41 * n ** 4 / 180,
+      13 * n ** 2 / 48 - 3 * n ** 3 / 5 + 557 * n ** 4 / 1440,
+      61 * n ** 3 / 240 - 103 * n ** 4 / 140,
+      49561 * n ** 4 / 161280],
+    be: [n / 2 - 2 * n ** 2 / 3 + 37 * n ** 3 / 96 - n ** 4 / 360,
+      n ** 2 / 48 + n ** 3 / 15 - 437 * n ** 4 / 1440,
+      17 * n ** 3 / 480 - 37 * n ** 4 / 840,
+      4397 * n ** 4 / 161280],
+  };
+})();
+
 export function llToMga(lat, lon, zone = SETTINGS.MGA_ZONE) {
-  const a = 6378137.0, f = 1 / 298.257222101, k0 = 0.9996;
+  const { e, k0, A, al } = GRS;
   const lon0 = (zone * 6 - 183) * Math.PI / 180;
-  const n = f / (2 - f);
-  const A = a / (1 + n) * (1 + n ** 2 / 4 + n ** 4 / 64);
-  const al = [
-    n / 2 - 2 * n ** 2 / 3 + 5 * n ** 3 / 16 + 41 * n ** 4 / 180,
-    13 * n ** 2 / 48 - 3 * n ** 3 / 5 + 557 * n ** 4 / 1440,
-    61 * n ** 3 / 240 - 103 * n ** 4 / 140,
-    49561 * n ** 4 / 161280,
-  ];
-  const e = Math.sqrt(f * (2 - f));
   const phi = lat * Math.PI / 180, lam = lon * Math.PI / 180 - lon0;
   const t = Math.sinh(Math.atanh(Math.sin(phi)) - e * Math.atanh(e * Math.sin(phi)));
   const xi_ = Math.atan2(t, Math.cos(lam));
@@ -75,6 +97,62 @@ export function llToMga(lat, lon, zone = SETTINGS.MGA_ZONE) {
     eta += al[j - 1] * Math.cos(2 * j * xi_) * Math.sinh(2 * j * eta_);
   }
   return [500000 + k0 * A * eta, 10000000 + k0 * A * xi];
+}
+
+export function mgaToLl(E, N, zone = SETTINGS.MGA_ZONE) {
+  const { e, k0, A, be } = GRS;
+  const lon0 = (zone * 6 - 183) * Math.PI / 180;
+  const xi = (N - 10000000) / (k0 * A), eta = (E - 500000) / (k0 * A);
+  let xi_ = xi, eta_ = eta;
+  for (let j = 1; j <= 4; j++) {
+    xi_ -= be[j - 1] * Math.sin(2 * j * xi) * Math.cosh(2 * j * eta);
+    eta_ -= be[j - 1] * Math.cos(2 * j * xi) * Math.sinh(2 * j * eta);
+  }
+  const tp = Math.sin(xi_) / Math.sqrt(Math.sinh(eta_) ** 2 + Math.cos(xi_) ** 2);
+  let t = tp;
+  for (let i = 0; i < 8; i++) { // Newton for t = tan(phi)
+    const s = Math.sinh(e * Math.atanh(e * t / Math.sqrt(1 + t * t)));
+    const tp_ = t * Math.sqrt(1 + s * s) - s * Math.sqrt(1 + t * t);
+    const dt = (tp - tp_) / Math.sqrt(1 + tp_ * tp_) * (1 + (1 - e * e) * t * t) / ((1 - e * e) * Math.sqrt(1 + t * t));
+    t += dt;
+    if (Math.abs(dt) < 1e-14) break;
+  }
+  const lam = Math.atan2(Math.sinh(eta_), Math.cos(xi_));
+  return [Math.atan(t) * 180 / Math.PI, (lam + lon0) * 180 / Math.PI];
+}
+
+// ------------------------------------------------------------------ terrain
+export function terrainSamplePlan(site, radius) {
+  const [E, N] = llToMga(site.lat, site.lon);
+  const half = radius * 1.3;
+  const step = Math.max(8, Math.ceil((2 * half) / 120));
+  const n = Math.ceil((2 * half) / step) + 1;
+  const e0 = E - half, n0 = N - half, points = [];
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    const [la, lo] = mgaToLl(e0 + i * step, n0 + j * step);
+    points.push([lo, la]);
+  }
+  return { e0, n0, step, nx: n, ny: n, points };
+}
+
+export function makeTerrain(plan, values) {
+  const { nx, ny } = plan;
+  const z = values.map((v) => (v == null || !Number.isFinite(v) ? null : v));
+  if (z.filter((v) => v != null).length < 4) return null;
+  for (let pass = 0; pass < 60 && z.includes(null); pass++) {
+    const copy = z.slice();
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const k = j * nx + i;
+      if (copy[k] != null) continue;
+      let s = 0, c = 0;
+      for (const [di, dj] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const ii = i + di, jj = j + dj;
+        if (ii >= 0 && jj >= 0 && ii < nx && jj < ny && copy[jj * nx + ii] != null) { s += copy[jj * nx + ii]; c++; }
+      }
+      if (c) z[k] = s / c;
+    }
+  }
+  return { e0: plan.e0, n0: plan.n0, step: plan.step, nx, ny, z: z.map((v) => v ?? 0) };
 }
 
 // ------------------------------------------------------------------- parsing
@@ -126,6 +204,15 @@ export function roadWidth(tags) {
   return { width: null, kind: null };
 }
 
+// "tunnel" | "bridge" | "ground"
+export function verticalKind(tags) {
+  const layer = parseNumber(tags.layer) || 0;
+  if ((tags.tunnel && tags.tunnel !== "no" && tags.tunnel !== "culvert") ||
+      tags.location === "underground" || (tags.railway === "subway" && layer < 0)) return "tunnel";
+  if ((tags.bridge && tags.bridge !== "no") || tags.man_made === "bridge") return "bridge";
+  return "ground";
+}
+
 // ------------------------------------------------------------------ geometry
 export function dedupe(pts, tol = 0.01) {
   const out = [];
@@ -135,14 +222,11 @@ export function dedupe(pts, tol = 0.01) {
   }
   return out;
 }
-
 export function signedArea(ring) {
   let s = 0;
   for (let i = 0; i < ring.length - 1; i++) s += ring[i][0] * ring[i + 1][1] - ring[i + 1][0] * ring[i][1];
   return s / 2;
 }
-
-// closed ring, CCW, first == last; null if degenerate
 export function cleanRing(pts) {
   let r = dedupe(pts);
   if (r.length < 3) return null;
@@ -151,11 +235,10 @@ export function cleanRing(pts) {
   else r[r.length - 1] = [a[0], a[1]];
   if (r.length < 4) return null;
   const A = signedArea(r);
-  if (Math.abs(A) < 0.5) return null; // < 0.5 m2
+  if (Math.abs(A) < 0.5) return null;
   if (A < 0) r.reverse();
   return r;
 }
-
 export function pointInRing(p, ring) {
   let inside = false;
   for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
@@ -164,7 +247,6 @@ export function pointInRing(p, ring) {
   }
   return inside;
 }
-
 export function centroid(ring) {
   let cx = 0, cy = 0, A = 0;
   for (let i = 0; i < ring.length - 1; i++) {
@@ -174,7 +256,15 @@ export function centroid(ring) {
   if (Math.abs(A) < 1e-9) return ring[0];
   return [cx / (3 * A), cy / (3 * A)];
 }
-
+export function densify(pts, step) {
+  const out = [pts[0]];
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1], b = pts[i], L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    const n = Math.max(1, Math.ceil(L / step));
+    for (let k = 1; k <= n; k++) out.push([a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n]);
+  }
+  return out;
+}
 export function offsetPolyline(pts, d) {
   const nseg = pts.length - 1, out = [];
   if (nseg < 1) return out;
@@ -193,16 +283,12 @@ export function offsetPolyline(pts, d) {
       let mx = n1[0] + n2[0], my = n1[1] + n2[1], ml = Math.hypot(mx, my);
       if (ml < 1e-6) { mx = n1[0]; my = n1[1]; ml = 1; }
       mx /= ml; my /= ml;
-      const cosHalf = mx * n1[0] + my * n1[1];
-      const s = d / Math.max(cosHalf, 0.35);
+      const s = d / Math.max(mx * n1[0] + my * n1[1], 0.35);
       out.push([p[0] + mx * s, p[1] + my * s]);
     }
   });
   return out;
 }
-
-// Road corridor as a set of quads (one per segment) plus round-ish joints.
-// Built per segment so self-overlapping bends never produce invalid polygons.
 export function roadPolygons(pts, width) {
   const h = width / 2, polys = [];
   for (let i = 0; i < pts.length - 1; i++) {
@@ -210,7 +296,6 @@ export function roadPolygons(pts, width) {
     const L = offsetPolyline(seg, h), R = offsetPolyline(seg, -h);
     polys.push([[L[0], L[1], R[1], R[0], L[0]]]);
   }
-  // joint caps (octagons) so bends and junctions close up cleanly
   for (let i = 1; i < pts.length - 1; i++) polys.push([octagon(pts[i], h)]);
   return polys;
 }
@@ -224,104 +309,204 @@ function octagon(c, r) {
   return ring;
 }
 
+// Mesh data: {v:[x,y,z,...], f:[[a,b,c(,d)], ...]}
+function tubeMesh(path3, radius, sides = 12) {
+  const v = [], f = [], n = path3.length;
+  for (let i = 0; i < n; i++) {
+    const a = path3[Math.max(0, i - 1)], b = path3[Math.min(n - 1, i + 1)];
+    let tx = b[0] - a[0], ty = b[1] - a[1], tz = b[2] - a[2];
+    const tl = Math.hypot(tx, ty, tz) || 1; tx /= tl; ty /= tl; tz /= tl;
+    let sx = ty, sy = -tx;
+    const sl = Math.hypot(sx, sy) || 1; sx /= sl; sy /= sl;
+    const ux = sy * tz, uy = -sx * tz, uz = sx * ty - sy * tx;
+    const p = path3[i];
+    for (let k = 0; k < sides; k++) {
+      const ang = (k / sides) * Math.PI * 2, c = Math.cos(ang), s = Math.sin(ang);
+      v.push(p[0] + radius * (c * sx + s * ux), p[1] + radius * (c * sy + s * uy), p[2] + radius * (s * uz));
+    }
+  }
+  for (let i = 0; i < n - 1; i++) for (let k = 0; k < sides; k++) {
+    const k2 = (k + 1) % sides;
+    f.push([i * sides + k, i * sides + k2, (i + 1) * sides + k2, (i + 1) * sides + k]);
+  }
+  return { v, f };
+}
+function ribbonMesh(path3, width) {
+  const v = [], f = [], h = width / 2;
+  const pts2 = path3.map((p) => [p[0], p[1]]);
+  const L = offsetPolyline(pts2, h), R = offsetPolyline(pts2, -h);
+  for (let i = 0; i < path3.length; i++) v.push(L[i][0], L[i][1], path3[i][2], R[i][0], R[i][1], path3[i][2]);
+  for (let i = 0; i < path3.length - 1; i++) f.push([2 * i, 2 * i + 1, 2 * i + 3, 2 * i + 2]);
+  return { v, f };
+}
+function smooth(values, win) {
+  return values.map((_, i) => {
+    let s = 0, c = 0;
+    for (let k = Math.max(0, i - win); k <= Math.min(values.length - 1, i + win); k++) { s += values[k]; c++; }
+    return s / c;
+  });
+}
+
 // ---------------------------------------------------------------- processing
-// osm: Overpass JSON (out body geom); cad: ArcGIS JSON (outSR 4326) or null
-// site: {lat, lon, label}; opts: {mode: "Offset"|"TrueMGA"}
-// libs: {union: polygonClipping.union}
-export function processData(osm, cad, site, opts, libs) {
+// osm: Overpass JSON; cad: NSW cadastre ArcGIS JSON (outSR 4326) or null;
+// terrain: makeTerrain() result or null; nswb: NSW Building_Large ArcGIS JSON or null
+// site: {lat, lon, label}; opts: {mode, radius}; libs: {union, earcut}
+export function processData(osm, cad, site, opts, libs, terrain = null, nswb = null) {
+  const S = SETTINGS;
   const [siteE, siteN] = llToMga(site.lat, site.lon);
   let baseE = 0, baseN = 0;
   if (opts.mode !== "TrueMGA") {
-    baseE = Math.floor(siteE / SETTINGS.OFFSET_ROUND_M) * SETTINGS.OFFSET_ROUND_M;
-    baseN = Math.floor(siteN / SETTINGS.OFFSET_ROUND_M) * SETTINGS.OFFSET_ROUND_M;
+    baseE = Math.floor(siteE / S.OFFSET_ROUND_M) * S.OFFSET_ROUND_M;
+    baseN = Math.floor(siteN / S.OFFSET_ROUND_M) * S.OFFSET_ROUND_M;
   }
   const P = (lat, lon) => { const [e, n] = llToMga(lat, lon); return [e - baseE, n - baseN]; };
+  const zAt = terrain ? makeZAt(terrain, baseE, baseN) : () => 0;
+  const drape = (pts, lift = 0.05) => densify(pts, S.DRAPE_STEP_M).map((p) => [p[0], p[1], zAt(p[0], p[1]) + lift]);
   const sitePt = P(site.lat, site.lon);
   const elements = (osm && osm.elements) || [];
   const model = {
-    meta: { siteE, siteN, baseE, baseN, mode: opts.mode, label: site.label, site: sitePt, zone: SETTINGS.MGA_ZONE },
-    buildings: [], centrelines: [], paths: [], rail: [], kerbs: [], roadSurface: [], trees: [], lots: [],
-    stats: { Tagged: 0, FromLevels: 0, Estimated: 0, parts: 0, roads: 0, paths: 0, trees: 0, lots: 0 },
-    siteLot: null,
+    meta: { siteE, siteN, baseE, baseN, mode: opts.mode, label: site.label, site: sitePt, zone: S.MGA_ZONE,
+      siteZ: zAt(sitePt[0], sitePt[1]), hasTerrain: !!terrain },
+    buildings: [], centrelines: [], paths: [], railLines: [], kerbs: [], meshes: [], trees: [], lots: [],
+    stats: { Tagged: 0, FromLevels: 0, Estimated: 0, NSW: 0, parts: 0, roads: 0, paths: 0, rail: 0, tunnels: 0, bridges: 0, trees: 0, lots: 0 },
+    siteLot: null, warnings: [],
   };
+  const addMesh = (layer, mesh, attrs = {}) => { if (mesh && mesh.f.length) model.meshes.push({ layer, mesh, attrs }); };
 
-  // buildings
+  // ---- buildings
   const outlines = [], parts = [];
   for (const el of elements) {
     const t = el.tags || {};
     if (el.type === "way" && el.geometry && (t.building || t["building:part"])) {
-      const ring = cleanRing(el.geometry.map(g => P(g.lat, g.lon)));
+      const ring = cleanRing(el.geometry.map((g) => P(g.lat, g.lon)));
       if (!ring) continue;
-      const rec = { ring, tags: t, id: `way/${el.id}` };
-      (t["building:part"] && !t.building ? parts : outlines).push(rec);
+      (t["building:part"] && !t.building ? parts : outlines).push({ ring, tags: t, id: `way/${el.id}` });
     } else if (el.type === "relation" && t.building) {
       for (const ring of joinOuterRings(el.members || [], P)) outlines.push({ ring, tags: t, id: `relation/${el.id}` });
     }
   }
-  const partCentres = parts.map(p => centroid(p.ring));
+  const place = (ring, h) => {
+    const c = centroid(ring), gC = zAt(c[0], c[1]);
+    const gMin = Math.min(gC, ...ring.map((p) => zAt(p[0], p[1])));
+    const z0 = h.base > 0 ? gC + h.base : gMin - (terrain ? S.BUILDING_EMBED_M : 0);
+    return { z0, z1: gC + h.top, ground: gC };
+  };
+  const partCentres = parts.map((p) => centroid(p.ring));
   for (const p of parts) {
-    const h = buildingHeights(p.tags);
-    model.buildings.push({ ring: p.ring, ...h, layer: "Context::Buildings::Parts (3D detail)", attrs: bAttrs(p, h) });
+    const h = buildingHeights(p.tags), z = place(p.ring, h);
+    model.buildings.push({ ring: p.ring, ...z, source: h.source, layer: "Context::Buildings::Parts (3D detail)", attrs: bAttrs(p, h, z) });
     model.stats.parts++;
   }
   const layerFor = { Tagged: "Context::Buildings::Height tagged", FromLevels: "Context::Buildings::Height from levels", Estimated: "Context::Buildings::Height estimated" };
   for (const o of outlines) {
-    const h = buildingHeights(o.tags);
-    const hasParts = partCentres.some(c => pointInRing(c, o.ring));
-    model.buildings.push({ ring: o.ring, ...h, hasParts,
-      layer: hasParts ? "Context::Buildings::Outlines replaced by parts" : layerFor[h.source], attrs: bAttrs(o, h) });
+    const h = buildingHeights(o.tags), z = place(o.ring, h);
+    const hasParts = partCentres.some((c) => pointInRing(c, o.ring));
+    model.buildings.push({ ring: o.ring, ...z, source: h.source, hasParts,
+      layer: hasParts ? "Context::Buildings::Outlines replaced by parts" : layerFor[h.source], attrs: bAttrs(o, h, z) });
     if (!hasParts) model.stats[h.source]++;
   }
+  if (nswb && Array.isArray(nswb.features)) {
+    const osmRings = outlines.map((o) => o.ring), osmC = osmRings.map(centroid);
+    for (const f of nswb.features) {
+      for (const r of (f.geometry && f.geometry.rings) || []) {
+        const ring = cleanRing(r.map(([x, y]) => P(y, x)));
+        if (!ring) continue;
+        const c = centroid(ring);
+        if (osmRings.some((o) => pointInRing(c, o)) || osmC.some((oc) => pointInRing(oc, ring))) continue;
+        const h = { base: 0, top: S.FALLBACK_LEVELS * S.STOREY_HEIGHT_M, source: "Estimated" };
+        const z = place(ring, h);
+        model.buildings.push({ ring, ...z, source: "NSW", layer: "Context::Buildings::NSW footprint, height estimated",
+          attrs: { source: "NSW Spatial Services topographic (Building_Large)", name: (f.attributes || {}).generalname,
+            height_m: r2(h.top), height_source: "Estimated", ground_rl: r2(z.ground), top_rl: r2(z.z1) } });
+        model.stats.NSW++;
+      }
+    }
+  }
 
-  // roads
+  // ---- roads, paths, rail
   const roadPolys = [];
   for (const el of elements) {
     const t = el.tags || {};
     if (el.type !== "way" || !el.geometry) continue;
-    if (t.highway && t.area !== "yes") {
+    const isRoad = t.highway && t.area !== "yes", isRail = t.railway && RAIL_TYPES.has(t.railway);
+    if (!isRoad && !isRail) continue;
+    const pts = dedupe(el.geometry.map((g) => P(g.lat, g.lon)));
+    if (pts.length < 2) continue;
+    const vk = verticalKind(t);
+    const layerN = parseNumber(t.layer) || (vk === "tunnel" ? -1 : vk === "bridge" ? 1 : 0);
+    const id = `way/${el.id}`;
+
+    if (isRoad) {
       const { width, kind } = roadWidth(t);
       if (!kind) continue;
-      const pts = dedupe(el.geometry.map(g => P(g.lat, g.lon)));
-      if (pts.length < 2) continue;
-      const attrs = { osm_id: `way/${el.id}`, highway: t.highway, name: t.name, width_m: round(width) };
-      if (kind === "road") {
-        model.centrelines.push({ pts, attrs });
+      const attrs = { osm_id: id, highway: t.highway, name: t.name, width_m: r2(width), level: vk };
+      if (vk === "tunnel") {
+        if (kind !== "road") continue; // skip underground walkways
+        addMesh("Context::Roads::Tunnels", tubeMesh(tunnelPath(pts, layerN, zAt), width / 2 + S.ROAD_TUNNEL_EXTRA_M),
+          { ...attrs, note: "tunnel depth approximate" });
+        model.stats.tunnels++;
+      } else if (vk === "bridge") {
+        const path = bridgePath(pts, layerN, zAt);
+        addMesh("Context::Roads::Bridges", ribbonMesh(path, width), attrs);
+        model.centrelines.push({ pts3: path, attrs });
+        model.stats.bridges++;
+      } else if (kind === "road") {
+        model.centrelines.push({ pts3: drape(pts), attrs });
         roadPolys.push(...roadPolygons(pts, width));
         model.stats.roads++;
       } else {
-        model.paths.push({ pts, attrs });
+        model.paths.push({ pts3: drape(pts, 0.1), attrs });
         model.stats.paths++;
       }
-    } else if (t.railway) {
-      const pts = dedupe(el.geometry.map(g => P(g.lat, g.lon)));
-      if (pts.length > 1) model.rail.push({ pts, attrs: { osm_id: `way/${el.id}`, railway: t.railway } });
-    }
-  }
-  if (roadPolys.length && libs && libs.union) {
-    try {
-      const merged = libs.union(...roadPolys); // MultiPolygon: [ [outer, hole...], ... ]
-      for (const poly of merged) {
-        const rings = poly.map(r => r.map(p => [p[0], p[1]]));
-        model.roadSurface.push(rings);
-        for (const r of rings) model.kerbs.push(r);
+    } else {
+      const tracks = parseNumber(t.tracks) || 1;
+      const attrs = { osm_id: id, railway: t.railway, name: t.name, level: vk, tracks };
+      model.stats.rail++;
+      let path;
+      if (vk === "tunnel") {
+        path = tunnelPath(pts, layerN, zAt);
+        addMesh("Context::Rail::Tunnels", tubeMesh(path, S.RAIL_TUNNEL_RADIUS_M * (tracks > 1 ? 1.5 : 1)),
+          { ...attrs, note: "tunnel depth approximate" });
+        model.stats.tunnels++;
+      } else if (vk === "bridge") {
+        path = bridgePath(pts, layerN, zAt);
+        addMesh("Context::Rail::Bridges", ribbonMesh(path, S.TRACK_WIDTH_M * tracks + 1), attrs);
+        model.stats.bridges++;
+      } else {
+        path = drape(pts, 0.15);
+        addMesh("Context::Rail::At grade", ribbonMesh(path, S.TRACK_WIDTH_M * tracks), attrs);
       }
-    } catch (e) {
-      model.warnings = (model.warnings || []).concat("Road merge failed: " + e.message);
+      model.railLines.push({ pts3: path, attrs });
     }
   }
 
-  // trees
+  let roadMerged = [];
+  if (roadPolys.length && libs && libs.union) {
+    try { roadMerged = libs.union(...roadPolys); }
+    catch (e) { model.warnings.push("Road merge failed: " + e.message); }
+  }
+  for (const poly of roadMerged) for (const r of poly) model.kerbs.push(drape(r, 0.08));
+
+  if (terrain) {
+    const { ground, road } = terrainMeshes(sitePt, opts.radius || 200, roadMerged, zAt);
+    addMesh("Context::Terrain", ground, { source: "NSW 5 m DEM (AHD)" });
+    addMesh("Context::Roads::Road surface", road, { note: "approximate road surface, on terrain" });
+  } else if (libs && libs.earcut) {
+    for (const poly of roadMerged) addMesh("Context::Roads::Road surface", flatMeshData(libs.earcut, poly, 0.02), { note: "approximate road surface" });
+  }
+
+  // ---- trees
   for (const el of elements) {
     const t = el.tags || {};
     if (el.type === "node" && t.natural === "tree") {
-      const d = parseLength(t.diameter_crown) || SETTINGS.TREE_CROWN_DIAMETER_M;
-      model.trees.push({ pt: P(el.lat, el.lon), r: d / 2, h: parseLength(t.height),
+      const pt = P(el.lat, el.lon), d = parseLength(t.diameter_crown) || S.TREE_CROWN_DIAMETER_M;
+      model.trees.push({ pt: [pt[0], pt[1], zAt(pt[0], pt[1])], r: d / 2, h: parseLength(t.height),
         attrs: { osm_id: `node/${el.id}`, species: t.species || t["species:en"], height_m: t.height } });
       model.stats.trees++;
     }
   }
 
-  // cadastre
+  // ---- cadastre
   if (cad && Array.isArray(cad.features)) {
     for (const f of cad.features) {
       const at = f.attributes || {};
@@ -330,7 +515,7 @@ export function processData(osm, cad, site, opts, libs) {
         const ring = cleanRing(r.map(([x, y]) => P(y, x)));
         if (!ring) continue;
         const isSite = pointInRing(sitePt, ring);
-        model.lots.push({ ring, isSite, attrs: { lot: label, cadid: at.cadid, plan: at.planlabel } });
+        model.lots.push({ ring, pts3: drape(ring, 0.12), isSite, attrs: { lot: label, cadid: at.cadid, plan: at.planlabel } });
         model.stats.lots++;
         if (isSite) model.siteLot = label;
       }
@@ -339,20 +524,94 @@ export function processData(osm, cad, site, opts, libs) {
   return model;
 }
 
-function bAttrs(rec, h) {
+function makeZAt(T, baseE, baseN) {
+  return (x, y) => {
+    let fx = (x + baseE - T.e0) / T.step, fy = (y + baseN - T.n0) / T.step;
+    fx = Math.min(Math.max(fx, 0), T.nx - 1.0001); fy = Math.min(Math.max(fy, 0), T.ny - 1.0001);
+    const i = Math.floor(fx), j = Math.floor(fy), u = fx - i, w = fy - j;
+    const z = (ii, jj) => T.z[jj * T.nx + ii];
+    return (1 - u) * (1 - w) * z(i, j) + u * (1 - w) * z(i + 1, j) + (1 - u) * w * z(i, j + 1) + u * w * z(i + 1, j + 1);
+  };
+}
+
+function tunnelPath(pts, layerN, zAt) {
+  const S = SETTINGS, d = densify(pts, 10);
+  const g = smooth(d.map((p) => zAt(p[0], p[1])), 8);
+  const depth = Math.max(S.TUNNEL_MIN_DEPTH_M, Math.abs(Math.min(layerN, -1)) * S.TUNNEL_DEPTH_PER_LAYER_M);
+  return d.map((p, i) => [p[0], p[1], g[i] - depth]);
+}
+function bridgePath(pts, layerN, zAt) {
+  const S = SETTINGS, d = densify(pts, 5);
+  const zs = d.map((p) => zAt(p[0], p[1]));
+  const z0 = zs[0], z1 = zs[zs.length - 1];
+  let total = 0; const acc = [0];
+  for (let i = 1; i < d.length; i++) { total += Math.hypot(d[i][0] - d[i - 1][0], d[i][1] - d[i - 1][1]); acc.push(total); }
+  const clear = Math.max(1, layerN) * S.BRIDGE_CLEARANCE_M;
+  return d.map((p, i) => {
+    const lerp = z0 + (z1 - z0) * (total ? acc[i] / total : 0);
+    const arch = total > 30 ? clear * Math.sin(Math.PI * acc[i] / total) : 0.3;
+    return [p[0], p[1], Math.max(lerp, zs[i] + arch) + 0.2];
+  });
+}
+
+function terrainMeshes(sitePt, radius, roadMerged, zAt) {
+  const step = SETTINGS.TERRAIN_MESH_STEP_M, R = radius * 1.2;
+  const n = Math.ceil((2 * R) / step) + 1;
+  const x0 = sitePt[0] - R, y0 = sitePt[1] - R;
+  const ground = { v: [], f: [] }, road = { v: [], f: [] };
+  const gIdx = new Int32Array(n * n).fill(-1), rIdx = new Int32Array(n * n).fill(-1);
+  const polys = roadMerged.map((poly) => {
+    let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+    for (const p of poly[0]) { minx = Math.min(minx, p[0]); miny = Math.min(miny, p[1]); maxx = Math.max(maxx, p[0]); maxy = Math.max(maxy, p[1]); }
+    return { poly, minx, miny, maxx, maxy };
+  });
+  const inRoad = (x, y) => polys.some((q) => x >= q.minx && x <= q.maxx && y >= q.miny && y <= q.maxy &&
+    pointInRing([x, y], q.poly[0]) && !q.poly.slice(1).some((h) => pointInRing([x, y], h)));
+  const vert = (mesh, map, i, j, lift) => {
+    const k = j * n + i;
+    if (map[k] < 0) {
+      const x = x0 + i * step, y = y0 + j * step;
+      map[k] = mesh.v.length / 3;
+      mesh.v.push(x, y, zAt(x, y) + lift);
+    }
+    return map[k];
+  };
+  for (let j = 0; j < n - 1; j++) for (let i = 0; i < n - 1; i++) {
+    const cx = x0 + (i + 0.5) * step, cy = y0 + (j + 0.5) * step;
+    if (Math.hypot(cx - sitePt[0], cy - sitePt[1]) > R) continue;
+    const [mesh, map, lift] = inRoad(cx, cy) ? [road, rIdx, 0.02] : [ground, gIdx, 0];
+    mesh.f.push([vert(mesh, map, i, j, lift), vert(mesh, map, i + 1, j, lift), vert(mesh, map, i + 1, j + 1, lift), vert(mesh, map, i, j + 1, lift)]);
+  }
+  return { ground, road };
+}
+
+function flatMeshData(earcut, rings, z) {
+  const flat = [], holes = [];
+  rings.forEach((r, i) => {
+    if (i > 0) holes.push(flat.length / 2);
+    for (const p of r.slice(0, -1)) flat.push(p[0], p[1]);
+  });
+  const tri = earcut(flat, holes.length ? holes : null);
+  const v = [], f = [];
+  for (let i = 0; i < flat.length; i += 2) v.push(flat[i], flat[i + 1], z);
+  for (let i = 0; i < tri.length; i += 3) f.push([tri[i], tri[i + 1], tri[i + 2]]);
+  return { v, f };
+}
+
+function bAttrs(rec, h, z) {
   const t = rec.tags;
   const addr = [t["addr:housenumber"], t["addr:street"]].filter(Boolean).join(" ");
-  return { osm_id: rec.id, height_m: round(h.top), base_m: round(h.base), height_source: h.source,
+  return { osm_id: rec.id, height_m: r2(h.top), base_m: r2(h.base), height_source: h.source,
+    ground_rl: r2(z.ground), top_rl: r2(z.z1),
     building: t.building || t["building:part"], levels: t["building:levels"], name: t.name, address: addr || undefined };
 }
-const round = x => Math.round(x * 100) / 100;
+const r2 = (x) => Math.round(x * 100) / 100;
 
 function joinOuterRings(members, P) {
-  const segs = members.filter(m => m.role === "outer" && m.geometry).map(m => m.geometry.map(g => P(g.lat, g.lon)));
+  const segs = members.filter((m) => m.role === "outer" && m.geometry).map((m) => m.geometry.map((g) => P(g.lat, g.lon)));
   const rings = [], tol = 0.05, eq = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]) < tol;
   while (segs.length) {
-    let cur = segs.shift();
-    let grew = true;
+    let cur = segs.shift(), grew = true;
     while (!eq(cur[0], cur[cur.length - 1]) && grew) {
       grew = false;
       for (let i = 0; i < segs.length; i++) {
@@ -370,13 +629,10 @@ function joinOuterRings(members, P) {
 }
 
 // ----------------------------------------------------------------- .3dm out
-// rhino: initialised rhino3dm module; earcut: earcut function
-// rhino3dm 8 exposes tables as methods, 9+ as properties - support both
-// rhino3dm 9 takes points as {X,Y,Z}
-const V = (x, y, z) => ({ X: x, Y: y, Z: z });
-const T = (o, k) => (typeof o[k] === "function" ? o[k]() : o[k]);
+const V = (x, y, z) => ({ X: x, Y: y, Z: z });                     // rhino3dm 9 point form
+const T = (o, k) => (typeof o[k] === "function" ? o[k]() : o[k]);   // tables: method (v8) or property (v9)
 
-export function build3dm(rhino, model, earcut) {
+export function build3dm(rhino, model) {
   const doc = new rhino.File3dm();
   const settings = T(doc, "settings");
   settings.modelUnitSystem = rhino.UnitSystem.Meters;
@@ -396,93 +652,63 @@ export function build3dm(rhino, model, earcut) {
     layerIndex[path] = idx;
     layerId[path] = layers.get(idx).id;
   }
-
   const attrs = (layer, user = {}) => {
     const a = new rhino.ObjectAttributes();
     a.layerIndex = layerIndex[layer];
     for (const [k, v] of Object.entries(user)) if (v != null && v !== "") a.setUserString(k, String(v));
     return a;
   };
-  const polyCurve = (pts, z = 0) => {
+  const curve3 = (pts3) => {
     const list = new rhino.Point3dList();
-    for (const p of pts) list.add(p[0], p[1], z);
+    for (const p of pts3) list.add(p[0], p[1], p[2] || 0);
     return new rhino.PolylineCurve(list);
   };
 
-  let fallbackMeshes = 0;
   for (const b of model.buildings) {
-    const crv = polyCurve(b.ring, b.base);
-    let geom = null;
-    try { geom = rhino.Extrusion.create(crv, b.top - b.base, true); } catch (e) { geom = null; }
-    if (!geom) { geom = prismMesh(rhino, earcut, b.ring, b.base, b.top); fallbackMeshes++; }
+    const geom = rhino.Extrusion.create(curve3(b.ring.map((p) => [p[0], p[1], b.z0])), b.z1 - b.z0, true);
     if (geom) objects.add(geom, attrs(b.layer, b.attrs));
   }
-  for (const c of model.centrelines) objects.add(polyCurve(c.pts), attrs("Context::Roads::Centrelines", c.attrs));
-  for (const c of model.paths) objects.add(polyCurve(c.pts), attrs("Context::Roads::Footpaths", c.attrs));
-  for (const c of model.rail) objects.add(polyCurve(c.pts), attrs("Context::Roads::Rail", c.attrs));
-  for (const k of model.kerbs) objects.add(polyCurve(k), attrs("Context::Roads::Kerb lines", { note: "approximate kerb line" }));
-  for (const rings of model.roadSurface) {
-    const m = flatMesh(rhino, earcut, rings, 0);
-    if (m) objects.add(m, attrs("Context::Roads::Road surface", { note: "approximate road surface" }));
+  for (const c of model.centrelines) objects.add(curve3(c.pts3), attrs("Context::Roads::Centrelines", c.attrs));
+  for (const c of model.paths) objects.add(curve3(c.pts3), attrs("Context::Roads::Footpaths", c.attrs));
+  for (const c of model.railLines) objects.add(curve3(c.pts3), attrs("Context::Rail::Centrelines", c.attrs));
+  for (const k of model.kerbs) objects.add(curve3(k), attrs("Context::Roads::Kerb lines", { note: "approximate kerb line" }));
+  for (const m of model.meshes) {
+    const mesh = toRhinoMesh(rhino, m.mesh);
+    if (mesh) objects.add(mesh, attrs(m.layer, m.attrs));
   }
   for (const t of model.trees) {
     const a = attrs("Context::Trees", t.attrs);
-    objects.addPoint(V(t.pt[0], t.pt[1], 0), a);
-    objects.addCircle(new rhino.Circle(V(t.pt[0], t.pt[1], 0), t.r), a);
+    objects.addPoint(V(t.pt[0], t.pt[1], t.pt[2]), a);
+    objects.addCircle(new rhino.Circle(V(t.pt[0], t.pt[1], t.pt[2]), t.r), a);
   }
-  for (const l of model.lots) {
-    objects.add(polyCurve(l.ring), attrs(l.isSite ? "Context::Lots::Site lot" : "Context::Lots::Cadastre", l.attrs));
-  }
+  for (const l of model.lots) objects.add(curve3(l.pts3), attrs(l.isSite ? "Context::Lots::Site lot" : "Context::Lots::Cadastre", l.attrs));
   const m = model.meta;
-  const dot = new rhino.TextDot(m.label.split(",")[0], V(m.site[0], m.site[1], 0));
-  objects.add(dot, attrs("Context::Site", { geocoded_as: m.label }));
+  objects.add(new rhino.TextDot(m.label.split(",")[0], V(m.site[0], m.site[1], m.siteZ)),
+    attrs("Context::Site", { geocoded_as: m.label, ground_rl: r2(m.siteZ) }));
 
   const strings = T(doc, "strings");
   const setS = (k, v) => (strings.setString ? strings.setString(k, v) : strings.set(k, v));
   setS("ContextBuilder_MGA_Zone", String(m.zone));
   setS("ContextBuilder_BasePoint_E", m.baseE.toFixed(3));
   setS("ContextBuilder_BasePoint_N", m.baseN.toFixed(3));
+  setS("ContextBuilder_Z", m.hasTerrain ? "AHD (from NSW 5 m DEM)" : "flat, z=0 is ground");
   setS("ContextBuilder_Site_E", m.siteE.toFixed(3));
   setS("ContextBuilder_Site_N", m.siteN.toFixed(3));
   setS("ContextBuilder_Address", m.label);
-  setS("ContextBuilder_Sources", "OpenStreetMap contributors (ODbL); NSW Spatial Services cadastre (CC BY 4.0)");
+  setS("ContextBuilder_Sources", "OpenStreetMap contributors (ODbL); NSW Spatial Services cadastre, elevation and topographic data (CC BY 4.0)");
 
   const bytes = doc.toByteArray();
   if (doc.destroy) doc.destroy(); else if (doc.delete) doc.delete();
-  return { bytes, fallbackMeshes };
+  return { bytes };
 }
 
-function flatMesh(rhino, earcut, rings, z) {
-  const flat = [], holes = [];
-  rings.forEach((r, i) => {
-    const pts = r.slice(0, -1);
-    if (i > 0) holes.push(flat.length / 2);
-    for (const p of pts) flat.push(p[0], p[1]);
-  });
-  const tri = earcut(flat, holes.length ? holes : null);
-  if (!tri.length) return null;
+function toRhinoMesh(rhino, data) {
+  if (!data.f.length) return null;
   const mesh = new rhino.Mesh();
-  for (let i = 0; i < flat.length; i += 2) T(mesh, "vertices").add(flat[i], flat[i + 1], z);
-  for (let i = 0; i < tri.length; i += 3) T(mesh, "faces").addFace(tri[i], tri[i + 1], tri[i + 2]);
+  const vs = T(mesh, "vertices"), fs = T(mesh, "faces");
+  for (let i = 0; i < data.v.length; i += 3) vs.add(data.v[i], data.v[i + 1], data.v[i + 2]);
+  for (const f of data.f) f.length === 4 ? fs.addFace(f[0], f[1], f[2], f[3]) : fs.addFace(f[0], f[1], f[2]);
   T(mesh, "normals").computeNormals();
   mesh.compact();
-  return mesh;
-}
-
-function prismMesh(rhino, earcut, ring, z0, z1) {
-  const pts = ring.slice(0, -1), n = pts.length;
-  const tri = earcut(pts.flat());
-  const mesh = new rhino.Mesh();
-  for (const p of pts) T(mesh, "vertices").add(p[0], p[1], z0);
-  for (const p of pts) T(mesh, "vertices").add(p[0], p[1], z1);
-  for (let i = 0; i < tri.length; i += 3) {
-    T(mesh, "faces").addFace(tri[i], tri[i + 2], tri[i + 1]);
-    T(mesh, "faces").addFace(n + tri[i], n + tri[i + 1], n + tri[i + 2]);
-  }
-  for (let i = 0; i < n; i++) {
-    const j = (i + 1) % n;
-    T(mesh, "faces").addFace(i, j, n + j, n + i);
-  }
-  T(mesh, "normals").computeNormals();
   return mesh;
 }

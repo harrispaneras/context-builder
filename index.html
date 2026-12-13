@@ -9,7 +9,7 @@
   :root {
     --bg: #f4f3ef; --panel: #ffffff; --ink: #1d1d1b; --muted: #77756f;
     --line: #dddbd4; --accent: #d2452b; --accent-ink: #fff; --ok: #3d7a4a;
-    --tag: #787878; --lev: #a5a5a5; --est: #e6963c;
+    --tag: #787878; --lev: #a5a5a5; --est: #e6963c; --nsw: #d7784a;
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink);
@@ -60,6 +60,12 @@
   #three canvas { display: block; }
   .legend { position: absolute; right: 12px; bottom: 12px; background: #ffffffe6; border: 1px solid var(--line);
     border-radius: 6px; padding: 8px 10px; font-size: 12px; z-index: 500; }
+  .links { display: flex; flex-wrap: wrap; gap: 6px; }
+  .links a { font-size: 12px; color: var(--ink); text-decoration: none; border: 1px solid var(--line);
+    border-radius: 999px; padding: 3px 9px; background: #fbfbf9; }
+  .links a:hover { border-color: var(--ink); }
+  .xray { position: absolute; left: 12px; top: 12px; z-index: 500; display: none; gap: 6px; align-items: center;
+    background: #ffffffe6; border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; font-size: 12.5px; cursor: pointer; }
   .busy { position: absolute; inset: 0; display: none; place-items: center; background: #f4f3efaa; z-index: 900;
     font-weight: 600; }
   .busy.on { display: grid; }
@@ -99,6 +105,8 @@
         <label><input type="checkbox" data-k="roads" checked> Roads</label>
         <label><input type="checkbox" data-k="trees" checked> Trees</label>
         <label><input type="checkbox" data-k="lots" checked> Lot boundaries</label>
+        <label><input type="checkbox" data-k="rail" checked> Rail</label>
+        <label><input type="checkbox" data-k="terrain" checked> Terrain</label>
       </div>
     </section>
 
@@ -111,6 +119,8 @@
     <section id="siteInfo" hidden>
       <label class="k">Site</label>
       <div class="coords" id="coords"></div>
+      <label class="k" style="margin-top:12px">Check against</label>
+      <div class="links" id="refLinks"></div>
     </section>
 
     <section id="statsBox" hidden>
@@ -125,7 +135,7 @@
 
     <footer>
       Data © <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap contributors</a> (ODbL) ·
-      Lot boundaries © NSW Spatial Services (CC BY 4.0). Heights are approximate; orange = estimated.
+      Lot boundaries, terrain, aerials and extra outlines © NSW Spatial Services (CC BY 4.0). Heights are approximate; orange = estimated. Tunnel depths are approximate.
     </footer>
   </aside>
 
@@ -137,10 +147,12 @@
     <div class="views">
       <div id="map"></div>
       <div id="three"></div>
+      <label class="xray" id="xrayBox"><input type="checkbox" id="xray"> X-ray ground (see tunnels)</label>
       <div class="legend" id="legend" hidden>
         <div><span class="sw" style="background:var(--tag)"></span>Height tagged</div>
         <div><span class="sw" style="background:var(--lev)"></span>Height from levels</div>
         <div><span class="sw" style="background:var(--est)"></span>Height estimated</div>
+        <div><span class="sw" style="background:var(--nsw)"></span>NSW outline, estimated</div>
       </div>
       <div class="busy" id="busy">Working…</div>
     </div>
