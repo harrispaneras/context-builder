@@ -3,7 +3,7 @@ import * as THREE from "./lib/three.module.min.js";
 import { OrbitControls } from "./lib/OrbitControls.js";
 import { earcut, union, intersection, difference, Delaunator } from "./lib/geomlibs.js?v=15";
 import { readPoints, parseHeader } from "./lidar.js?v=17";
-import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, applyLidar, LIDAR_LAYER, SETTINGS } from "./core.js?v=19";
+import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, applyLidar, LIDAR_LAYER, SETTINGS } from "./core.js?v=20";
 
 const NOMINATIM = "https://nominatim.openstreetmap.org/search";
 const OVERPASS = [

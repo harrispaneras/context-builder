@@ -945,7 +945,7 @@ export function applyLidar(model, cloud, libs, log = () => {}) {
     if (fit && fit.form !== "flat") {
       form = fit.form;
       const roofZ = (x, y) => Math.min(Math.max(fit.z(x, y), ground + 2.4), top + 0.3);
-      mesh = simpleSolid(ring, z0, roofZ, fit.ridgeLine, libs);
+      try { mesh = simpleSolid(ring, z0, roofZ, fit.ridgeLine, libs); } catch (e) { mesh = null; }
       massTop = top;
     }
     if (!mesh) {
@@ -1020,7 +1020,7 @@ function simpleSolid(ring, z0, roofZ, ridgeLine, libs) {
   for (const q of pts) v.push(q[0], q[1], roofZ(q[0], q[1]));          // n..2n-1 top
   for (let i = 0; i < n; i++) { const j = (i + 1) % n; f.push([i, j, n + j, n + i]); }   // walls
   const tri = (ids, flip) => {
-    const t = libs.earcut(ids.flatMap((k) => [pts[k][0], pts[k][1]]));
+    const t = libs.earcut(ids.flatMap((k) => [pts[k % n][0], pts[k % n][1]]));
     for (let k = 0; k < t.length; k += 3) f.push(flip ? [ids[t[k]], ids[t[k + 2]], ids[t[k + 1]]] : [ids[t[k]], ids[t[k + 1]], ids[t[k + 2]]]);
   };
   tri([...Array(n).keys()], true);                                       // floor
