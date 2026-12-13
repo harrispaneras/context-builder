@@ -9,7 +9,7 @@
   :root {
     --bg: #f4f3ef; --panel: #ffffff; --ink: #1d1d1b; --muted: #77756f;
     --line: #dddbd4; --accent: #d2452b; --accent-ink: #fff; --ok: #3d7a4a;
-    --tag: #787878; --lev: #a5a5a5; --est: #e6963c; --nsw: #d7784a;
+    --tag: #787878; --lev: #a5a5a5; --est: #e6963c; --nsw: #d7784a; --lot: #f0cf9c;
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink);
@@ -100,7 +100,7 @@
     <section>
       <label class="k" for="addr">Address or "lat, lon"</label>
       <div class="row">
-        <input id="addr" type="text" placeholder="e.g. 1 Martin Place, Sydney NSW" autocomplete="off">
+        <input id="addr" type="text" placeholder="e.g. 169-173 Lord St, Newtown" autocomplete="off">
         <button id="find">Find</button>
       </div>
       <div class="hint">Or click the map to place the site.</div>
@@ -123,6 +123,10 @@
         <label><input type="checkbox" data-k="rail" checked> Rail</label>
         <label><input type="checkbox" data-k="terrain" checked> Terrain</label>
       </div>
+      <label style="display:flex;gap:6px;align-items:flex-start;margin-top:10px;font-size:13px;cursor:pointer">
+        <input type="checkbox" id="fillLots" checked style="margin-top:3px">
+        <span>Fill unmapped houses from lots<br><span class="hint" style="margin:0">Estimated blocks where a lot has an address but no known building</span></span>
+      </label>
     </section>
 
     <section>
@@ -168,6 +172,7 @@
         <div><span class="sw" style="background:var(--lev)"></span>Height from levels</div>
         <div><span class="sw" style="background:var(--est)"></span>Height estimated</div>
         <div><span class="sw" style="background:var(--nsw)"></span>NSW outline, estimated</div>
+        <div><span class="sw" style="background:var(--lot)"></span>Lot-based estimate</div>
       </div>
       <div class="busy" id="busy">
         <div class="pcard">
@@ -181,6 +186,6 @@
 </div>
 
 <script src="lib/leaflet/leaflet.js"></script>
-<script type="module" src="app.js?v=5"></script>
+<script type="module" src="app.js?v=6"></script>
 </body>
 </html>

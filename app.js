@@ -2,7 +2,7 @@
 import * as THREE from "./lib/three.module.min.js";
 import { OrbitControls } from "./lib/OrbitControls.js";
 import { earcut, union } from "./lib/geomlibs.js";
-import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, SETTINGS } from "./core.js?v=5";
+import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, SETTINGS } from "./core.js?v=6";
 
 const NOMINATIM = "https://nominatim.openstreetmap.org/search";
 const OVERPASS = [
@@ -15,6 +15,10 @@ const SIX = ["https://maps.six.nsw.gov.au", "https://maps1.six.nsw.gov.au"];
 const CADASTRE = "/arcgis/rest/services/public/NSW_Cadastre/MapServer/9/query";
 const NSW_BUILDINGS = "/arcgis/rest/services/sixmaps/LPIMap/MapServer/66/query";
 const DEM = "/arcgis/rest/services/public/NSW_5M_Elevation/ImageServer/getSamples";
+const NSW_ADDR = "https://portal.spatial.nsw.gov.au/server/rest/services/NSW_Geocoded_Addressing_Theme/FeatureServer/1/query";
+const ABBR = { ST: "STREET", RD: "ROAD", AVE: "AVENUE", AV: "AVENUE", PDE: "PARADE", HWY: "HIGHWAY", LN: "LANE", PL: "PLACE",
+  CRES: "CRESCENT", CR: "CRESCENT", DR: "DRIVE", TCE: "TERRACE", CT: "COURT", CCT: "CIRCUIT", BVD: "BOULEVARD", BLVD: "BOULEVARD",
+  CL: "CLOSE", SQ: "SQUARE", ESP: "ESPLANADE", GR: "GROVE", HTS: "HEIGHTS", WY: "WAY", PKWY: "PARKWAY", MWY: "MOTORWAY" };
 
 const $ = (id) => document.getElementById(id);
 const state = { site: null, radius: 200, mode: "Offset", osm: null, cad: null, nswb: null, terrain: null, model: null };
@@ -78,8 +82,8 @@ const overlay = L.layerGroup().addTo(map);
 L.control.layers(basemaps, { "Built context": overlay }, { position: "topright" }).addTo(map);
 let marker = null, circle = null;
 
-function setSite(lat, lon, label) {
-  state.site = { lat, lon, label: label || `${lat.toFixed(6)}, ${lon.toFixed(6)}` };
+function setSite(lat, lon, label, points = null) {
+  state.site = { lat, lon, label: label || `${lat.toFixed(6)}, ${lon.toFixed(6)}`, points };
   if (!marker) {
     marker = L.circleMarker([lat, lon], { radius: 7, color: "#d2452b", fillColor: "#d2452b", fillOpacity: 1 }).addTo(map);
     circle = L.circle([lat, lon], { radius: state.radius, color: "#d2452b", weight: 1.5, fillOpacity: 0.04, dashArray: "4 4" }).addTo(map);
@@ -121,15 +125,40 @@ $("mode").addEventListener("click", (e) => {
 });
 document.querySelectorAll(".checks input").forEach((c) => c.addEventListener("change", () => state.model && renderPreview()));
 $("xray").addEventListener("change", () => state.model && renderPreview());
+$("fillLots").addEventListener("change", () => state.osm && rebuildModel());
 const include = () => Object.fromEntries([...document.querySelectorAll(".checks input")].map((c) => [c.dataset.k, c.checked]));
 
 function invalidate() {
-  state.osm = state.cad = state.nswb = state.terrain = state.model = null;
+  state.osm = state.cad = state.nswb = state.terrain = state.addrPts = state.model = null;
   overlay.clearLayers();
   $("download").disabled = true; $("statsBox").hidden = true; $("legend").hidden = true;
 }
 
 // ------------------------------------------------------------------ search
+// NSW address points first (exact house numbers, ranges like 169-173), then OpenStreetMap search
+async function nswGeocode(q) {
+  const clean = q.toUpperCase().replace(/,/g, " ").replace(/\b(NSW|NEW SOUTH WALES|AUSTRALIA)\b/g, " ").replace(/\b\d{4}\b\s*$/, " ")
+    .replace(/\s+/g, " ").trim();
+  const m = clean.match(/^(?:(?:UNIT|SHOP|SUITE|LEVEL)\s*\S+\s+|\d+[A-Z]?\s*\/\s*)?(\d+)([A-Z]?)(?:\s*[-–]\s*(\d+)[A-Z]?)?\s+(.+)$/);
+  if (!m) return null;
+  const words = m[4].split(" ").map((w) => ABBR[w.replace(/\./g, "")] || w).join(" ").replace(/'/g, "''");
+  const a = +m[1], b = m[3] ? Math.min(+m[3], a + 40) : a;
+  const nums = [];
+  for (let n = a; n <= b; n += a === b ? 1 : (b - a) % 2 === 0 ? 2 : 1) nums.push(n);
+  const hits = [];
+  for (const n of nums.slice(0, 12)) {
+    const res = await (await fetch(NSW_ADDR + "?" + new URLSearchParams({
+      where: `address LIKE '${n}${n === a ? m[2] : ""} ${words}%'`, outFields: "address", returnGeometry: "true",
+      outSR: 4326, f: "json", resultRecordCount: 3 }))).json();
+    const f = (res.features || [])[0];
+    if (f) hits.push({ lat: f.geometry.y, lon: f.geometry.x, address: f.attributes.address });
+  }
+  if (!hits.length) return null;
+  const lat = hits.reduce((s, h) => s + h.lat, 0) / hits.length, lon = hits.reduce((s, h) => s + h.lon, 0) / hits.length;
+  const label = hits.length > 1 ? `${hits[0].address.replace(/^\d+\S*/, `${a}-${b}`)} (NSW address points)` : `${hits[0].address} (NSW address point)`;
+  return { lat, lon, label, points: hits.map((h) => [h.lat, h.lon]) };
+}
+
 async function find() {
   const q = $("addr").value.trim();
   if (!q) return;
@@ -137,11 +166,19 @@ async function find() {
   if (m) return setSite(+m[1], +m[2], q);
   busy(true, "Finding address…");
   try {
-    const url = `${NOMINATIM}?` + new URLSearchParams({ q, format: "json", limit: 1, countrycodes: "au" });
-    const res = await (await fetch(url, { headers: { "Accept-Language": "en" } })).json();
-    if (!res.length) throw new Error("Address not found. Try a simpler form, or click the map.");
-    setSite(+res[0].lat, +res[0].lon, res[0].display_name);
-    log("Found: " + res[0].display_name);
+    let hit = null;
+    try { hit = await nswGeocode(q); } catch (e) { log("  NSW address search unavailable: " + e.message); }
+    if (hit) {
+      setSite(hit.lat, hit.lon, hit.label, hit.points);
+      log("Found: " + hit.label);
+    } else {
+      const url = `${NOMINATIM}?` + new URLSearchParams({ q, format: "json", limit: 1, countrycodes: "au" });
+      const res = await (await fetch(url, { headers: { "Accept-Language": "en" } })).json();
+      if (!res.length) throw new Error("Address not found. Try a simpler form, or click the map.");
+      setSite(+res[0].lat, +res[0].lon, res[0].display_name);
+      log("Found (approximate, OpenStreetMap): " + res[0].display_name);
+      if (!/\d/.test(res[0].display_name.split(",")[0])) log("  House number not matched - click the map on the exact lot if needed.", true);
+    }
   } catch (e) { log(e.message, true); }
   busy(false);
 }
@@ -207,6 +244,20 @@ const fetchNswBuildings = (site, radius) => sixFetch(NSW_BUILDINGS, {
   geometry: envelope(site, radius), geometryType: "esriGeometryEnvelope", inSR: 4326, outSR: 4326,
   spatialRel: "esriSpatialRelIntersects", outFields: "generalname", returnGeometry: "true", f: "json" });
 
+async function fetchAddressPoints(site, radius) {
+  const pts = [];
+  for (let page = 0; page < 5; page++) {
+    const res = await (await fetch(NSW_ADDR + "?" + new URLSearchParams({
+      geometry: envelope(site, radius), geometryType: "esriGeometryEnvelope", inSR: 4326, outSR: 4326,
+      spatialRel: "esriSpatialRelIntersects", outFields: "rid", returnGeometry: "true", f: "json",
+      resultOffset: page * 2000, resultRecordCount: 2000 }))).json();
+    if (res.error) throw new Error(res.error.message || "address service error");
+    for (const f of res.features || []) pts.push([f.geometry.y, f.geometry.x]);
+    if (!res.exceededTransferLimit && (res.features || []).length < 2000) break;
+  }
+  return pts;
+}
+
 async function fetchTerrain(site, radius) {
   const plan = terrainSamplePlan(site, radius);
   const values = new Array(plan.points.length).fill(null);
@@ -243,6 +294,7 @@ async function build() {
     { key: "terrain", label: "Terrain (NSW elevation)", weight: 30 },
     { key: "cad", label: "Lot boundaries (NSW cadastre)", weight: 10 },
     { key: "nswb", label: "Extra NSW building outlines", weight: 10 },
+    { key: "addr", label: "NSW address points (for gap filling)", weight: 5 },
     { key: "geom", label: "Building geometry", weight: 10 },
     { key: "preview", label: "3D preview", weight: 5 },
   ]);
@@ -254,13 +306,14 @@ async function build() {
       (e) => { progress.set(key, "fail", "skipped"); log(`  ${key} failed: ${e.message}`, true); if (!soft) throw e; return null; });
   };
   try {
-    const [osm, terrain, cad, nswb] = await Promise.all([
+    const [osm, terrain, cad, nswb, addrPts] = await Promise.all([
       track("osm", fetchOsm(state.site, state.radius), false, (v) => `${v.elements.length} features`),
       track("terrain", fetchTerrain(state.site, state.radius)),
       track("cad", fetchCadastre(state.site, state.radius), true, (v) => `${v.features?.length || 0} lots`),
       track("nswb", fetchNswBuildings(state.site, state.radius), true, (v) => `${v.features?.length || 0} outlines`),
+      track("addr", fetchAddressPoints(state.site, state.radius), true, (v) => `${v.length} addresses`),
     ]);
-    Object.assign(state, { osm, cad, nswb, terrain });
+    Object.assign(state, { osm, cad, nswb, terrain, addrPts });
     log(`  OpenStreetMap: ${osm.elements.length} features` + (cad ? ` · Lots: ${cad.features?.length || 0}` : "") +
       (nswb ? ` · NSW outlines: ${nswb.features?.length || 0}` : "") + (terrain ? ` · Terrain: ${terrain.nx}×${terrain.ny} @ ${terrain.step} m` : ""));
     progress.set("geom", "run", "working…"); await nextFrame();
@@ -277,7 +330,8 @@ async function build() {
 $("build").addEventListener("click", build);
 
 function rebuildModel(draw = true) {
-  state.model = processData(state.osm, state.cad, state.site, { mode: state.mode, radius: state.radius },
+  state.model = processData(state.osm, state.cad, state.site,
+    { mode: state.mode, radius: state.radius, fillFromLots: $("fillLots").checked, addrPts: state.addrPts },
     { union, earcut }, state.terrain, state.nswb);
   state.model.warnings.forEach((w) => log("  " + w, true));
   showStats();
@@ -291,6 +345,7 @@ function showStats() {
     ['<span class="sw" style="background:var(--lev)"></span>Buildings, from levels', s.FromLevels],
     ['<span class="sw" style="background:var(--est)"></span>Buildings, estimated', s.Estimated],
     ['<span class="sw" style="background:var(--nsw)"></span>Extra NSW outlines', s.NSW],
+    ['<span class="sw" style="background:var(--lot)"></span>Lot-based estimates', s.Lot || 0],
     ["3D building parts", s.parts], ["Roads", s.roads], ["Footpaths", s.paths], ["Rail lines", s.rail],
     ["Tunnels (tubes)", s.tunnels], ["Bridges", s.bridges], ["Trees", s.trees], ["Lots", s.lots],
     ["Site lot", state.model.siteLot || "not found"],
@@ -354,6 +409,7 @@ const MAT = {
   "Context::Buildings::Height from levels": lam(0xd8d7d1),
   "Context::Buildings::Height estimated": lam(0xf0b674),
   "Context::Buildings::NSW footprint, height estimated": lam(0xe09468),
+  "Context::Buildings::Lot-based estimate (no footprint data)": lam(0xf3d3a2),
   "Context::Buildings::Parts (3D detail)": lam(0xc8c8d0),
   "Context::Terrain": lam(0xe2ddd0),
   "Context::Roads::Road surface": lam(0x9a9892),

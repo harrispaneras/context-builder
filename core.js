@@ -18,6 +18,9 @@ export const SETTINGS = {
   ROAD_TUNNEL_EXTRA_M: 1.0,    // road tunnel radius = width/2 + this
   BRIDGE_CLEARANCE_M: 6,       // fallback deck height above ground per bridge layer
   TRACK_WIDTH_M: 3.2,          // at-grade rail corridor width per track
+  LOT_FILL_FRONT_SETBACK_M: 3, // lot-based estimates start this far back from the road edge
+  LOT_FILL_DEPTH_M: 18,        // ...and stop this far back from the road edge
+  LOT_FILL_LEVELS: 2,
 };
 
 export const DEFAULT_LEVELS = {
@@ -46,6 +49,7 @@ export const LAYERS = [
   ["Context::Buildings::Height from levels", [160, 160, 160]],
   ["Context::Buildings::Height estimated", [230, 150, 60]],
   ["Context::Buildings::NSW footprint, height estimated", [215, 120, 70]],
+  ["Context::Buildings::Lot-based estimate (no footprint data)", [235, 190, 120]],
   ["Context::Buildings::Parts (3D detail)", [140, 140, 150]],
   ["Context::Buildings::Outlines replaced by parts", [200, 200, 200]],
   ["Context::Roads", [90, 90, 90]],
@@ -363,12 +367,13 @@ export function processData(osm, cad, site, opts, libs, terrain = null, nswb = n
   const zAt = terrain ? makeZAt(terrain, baseE, baseN) : () => 0;
   const drape = (pts, lift = 0.05) => densify(pts, S.DRAPE_STEP_M).map((p) => [p[0], p[1], zAt(p[0], p[1]) + lift]);
   const sitePt = P(site.lat, site.lon);
+  const sitePts = (site.points && site.points.length ? site.points : [[site.lat, site.lon]]).map(([la, lo]) => P(la, lo));
   const elements = (osm && osm.elements) || [];
   const model = {
     meta: { siteE, siteN, baseE, baseN, mode: opts.mode, label: site.label, site: sitePt, zone: S.MGA_ZONE,
       siteZ: zAt(sitePt[0], sitePt[1]), hasTerrain: !!terrain },
     buildings: [], centrelines: [], paths: [], railLines: [], kerbs: [], meshes: [], trees: [], lots: [],
-    stats: { Tagged: 0, FromLevels: 0, Estimated: 0, NSW: 0, parts: 0, roads: 0, paths: 0, rail: 0, tunnels: 0, bridges: 0, trees: 0, lots: 0 },
+    stats: { Tagged: 0, FromLevels: 0, Estimated: 0, NSW: 0, Lot: 0, parts: 0, roads: 0, paths: 0, rail: 0, tunnels: 0, bridges: 0, trees: 0, lots: 0 },
     siteLot: null, warnings: [],
   };
   const addMesh = (layer, mesh, attrs = {}) => { if (mesh && mesh.f.length) model.meshes.push({ layer, mesh, attrs }); };
@@ -429,7 +434,7 @@ export function processData(osm, cad, site, opts, libs, terrain = null, nswb = n
   }
 
   // ---- roads, paths, rail
-  const roadPolys = [];
+  const roadPolys = [], roadAxes = [];
   for (const el of elements) {
     const t = el.tags || {};
     if (el.type !== "way" || !el.geometry) continue;
@@ -458,6 +463,7 @@ export function processData(osm, cad, site, opts, libs, terrain = null, nswb = n
       } else if (kind === "road") {
         model.centrelines.push({ pts3: drape(pts), attrs });
         roadPolys.push(...roadPolygons(pts, width));
+        roadAxes.push({ pts, width });
         model.stats.roads++;
       } else {
         model.paths.push({ pts3: drape(pts, 0.1), attrs });
@@ -519,14 +525,54 @@ export function processData(osm, cad, site, opts, libs, terrain = null, nswb = n
       for (const r of (f.geometry && f.geometry.rings) || []) {
         const ring = cleanRing(r.map(([x, y]) => P(y, x)));
         if (!ring) continue;
-        const isSite = pointInRing(sitePt, ring);
+        const isSite = sitePts.some((sp) => pointInRing(sp, ring));
         model.lots.push({ ring, pts3: drape(ring, 0.12), isSite, attrs: { lot: label, cadid: at.cadid, plan: at.planlabel } });
         model.stats.lots++;
-        if (isSite) model.siteLot = label;
+        if (isSite) model.siteLot = model.siteLot && model.siteLot !== label ? `${model.siteLot}, ${label}` : label;
       }
     }
   }
+  // ---- lot-based estimates where no footprint exists (e.g. unmapped terraces)
+  if (opts.fillFromLots && libs && libs.intersection && libs.difference && model.lots.length && roadAxes.length) {
+    try { fillFromLots(model, roadAxes, opts.addrPts ? opts.addrPts.map(([la, lo]) => P(la, lo)) : null, libs, place); }
+    catch (e) { model.warnings.push("Lot-based estimates failed: " + e.message); }
+  }
   return model;
+}
+
+function fillFromLots(model, roadAxes, addrPts, libs, place) {
+  const S = SETTINGS;
+  const near = [], far = [];
+  for (const { pts, width } of roadAxes) {
+    near.push(...roadPolygons(pts, width + 2 * S.LOT_FILL_FRONT_SETBACK_M));
+    far.push(...roadPolygons(pts, width + 2 * S.LOT_FILL_DEPTH_M));
+  }
+  const nearU = libs.union(...near), farU = libs.union(...far);
+  const bbox = (r) => r.reduce((b, p) => [Math.min(b[0], p[0]), Math.min(b[1], p[1]), Math.max(b[2], p[0]), Math.max(b[3], p[1])], [Infinity, Infinity, -Infinity, -Infinity]);
+  const existing = model.buildings.map((b) => ({ ring: b.ring, c: centroid(b.ring), bb: bbox(b.ring) }));
+  const seen = new Set();
+  for (const lot of model.lots) {
+    const area = Math.abs(signedArea(lot.ring));
+    if (area < 40 || area > 2500) continue;
+    const key = centroid(lot.ring).map((v) => v.toFixed(1)).join(",");
+    if (seen.has(key)) continue; seen.add(key);
+    const lb = bbox(lot.ring), lc = centroid(lot.ring);
+    const occupied = existing.some((e) => e.bb[0] < lb[2] && e.bb[2] > lb[0] && e.bb[1] < lb[3] && e.bb[3] > lb[1] &&
+      (pointInRing(e.c, lot.ring) || pointInRing(lc, e.ring)));
+    if (occupied) continue;
+    if (addrPts && !addrPts.some((p) => p[0] >= lb[0] && p[0] <= lb[2] && p[1] >= lb[1] && p[1] <= lb[3] && pointInRing(p, lot.ring))) continue;
+    const zone = libs.difference(libs.intersection([lot.ring], farU), nearU);
+    for (const poly of zone) {
+      const ring = cleanRing(poly[0]);
+      if (!ring || Math.abs(signedArea(ring)) < 15) continue;
+      const h = { base: 0, top: S.LOT_FILL_LEVELS * S.STOREY_HEIGHT_M, source: "Estimated" };
+      const z = place(ring, h);
+      model.buildings.push({ ring, ...z, source: "Lot", layer: "Context::Buildings::Lot-based estimate (no footprint data)",
+        attrs: { source: "Estimated from NSW lot boundary and address point (no footprint data)", lot: lot.attrs.lot,
+          height_m: r2(h.top), height_source: "Estimated", ground_rl: r2(z.ground), top_rl: r2(z.z1) } });
+      model.stats.Lot = (model.stats.Lot || 0) + 1;
+    }
+  }
 }
 
 function makeZAt(T, baseE, baseN) {
