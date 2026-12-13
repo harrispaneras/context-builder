@@ -409,8 +409,13 @@ export function processData(osm, cad, site, opts, libs, terrain = null, nswb = n
     const osmRings = outlines.map((o) => o.ring), osmC = osmRings.map(centroid);
     for (const f of nswb.features) {
       for (const r of (f.geometry && f.geometry.rings) || []) {
-        const ring = cleanRing(r.map(([x, y]) => P(y, x)));
+        const raw = r.map(([x, y]) => P(y, x));
+        // ArcGIS: outer rings are clockwise, holes anticlockwise - holes are not buildings
+        if (signedArea(raw.concat([raw[0]])) > 0) continue;
+        const ring = cleanRing(raw);
         if (!ring) continue;
+        const area = Math.abs(signedArea(ring));
+        if (area < 20 || area > 40000) continue; // skip slivers and area features (e.g. whole urban areas)
         const c = centroid(ring);
         if (osmRings.some((o) => pointInRing(c, o)) || osmC.some((oc) => pointInRing(oc, ring))) continue;
         const h = { base: 0, top: S.FALLBACK_LEVELS * S.STOREY_HEIGHT_M, source: "Estimated" };
