@@ -2,8 +2,8 @@
 import * as THREE from "./lib/three.module.min.js";
 import { OrbitControls } from "./lib/OrbitControls.js";
 import { earcut, union, intersection, difference, Delaunator } from "./lib/geomlibs.js?v=15";
-import { readPoints, parseHeader } from "./lidar.js?v=15";
-import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, applyLidar, LIDAR_LAYER, SETTINGS } from "./core.js?v=15";
+import { readPoints, parseHeader } from "./lidar.js?v=17";
+import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, applyLidar, LIDAR_LAYER, SETTINGS } from "./core.js?v=17";
 
 const NOMINATIM = "https://nominatim.openstreetmap.org/search";
 const OVERPASS = [
@@ -649,7 +649,7 @@ function setLidarText() {
   if (!state.site) { t.textContent = ""; return; }
   const [e, n] = llToMga(state.site.lat, state.site.lon);
   t.innerHTML = ` Your site is at <span class="data">E ${(e / 1000).toFixed(2)} km, N ${(n / 1000).toFixed(2)} km</span> (MGA56): pick the tile(s) covering the ${state.radius} m radius.`;
-  if (!state.cloud) { $("lidarDrop").classList.remove("done"); $("lidarDropText").textContent = "Drop .laz / .las tiles here, or click to choose"; }
+  if (!state.cloud) { $("lidarDrop").classList.remove("done"); $("lidarDropText").textContent = "Drop the ELVIS .zip (or .laz / .las tiles) here, or click to choose"; }
 }
 
 async function loadLidar(files) {
@@ -667,7 +667,25 @@ async function loadLidar(files) {
   try {
     for (const [i, f] of [...files].entries()) {
       progress.set("f" + i, "run", "reading file…");
-      const buf = await f.arrayBuffer();
+      let buf = await f.arrayBuffer();
+      if (/\.zip$/i.test(f.name)) {                       // ELVIS delivers tiles in a zip: take the .laz/.las inside
+        progress.set("f" + i, "run", "unzipping…");
+        const { unzip } = await import("./lib/fflate.js");
+        const entries = await new Promise((res, rej) => unzip(new Uint8Array(buf), { filter: (e) => /\.(laz|las)$/i.test(e.name) }, (err, out) => err ? rej(err) : res(out)));
+        const names = Object.keys(entries);
+        if (!names.length) throw new Error(`${f.name} has no .laz or .las inside`);
+        log(`  ${f.name}: ${names.join(", ")}`);
+        const inner = names.map((n) => entries[n]);
+        buf = null;
+        for (const [j, u8] of inner.entries()) {
+          const ab = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+          const cloud = await readPoints(ab, box, lazFactory, (p) => progress.set("f" + i, "run", `tile ${j + 1}/${inner.length}: ${Math.round(p * 100)}%`, (j + p) / inner.length));
+          log(`    ${names[j]}: ${cloud.n.toLocaleString()} points near the site` + (cloud.header.datum !== "unknown" ? `, ${cloud.header.datum}` : ""));
+          if (cloud.n) parts.push(cloud);
+        }
+        progress.set("f" + i, "ok", `${names.length} tile${names.length > 1 ? "s" : ""}`);
+        continue;
+      }
       const h = parseHeader(buf);
       const cloud = await readPoints(buf, box, lazFactory, (p) => progress.set("f" + i, "run", `${Math.round(p * 100)}%`, p));
       progress.set("f" + i, cloud.n ? "ok" : "fail", cloud.n ? `${(cloud.n / 1e6).toFixed(2)} M pts` : "outside site");
