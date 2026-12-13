@@ -2,7 +2,7 @@
 import * as THREE from "./lib/three.module.min.js";
 import { OrbitControls } from "./lib/OrbitControls.js";
 import { earcut, union, intersection, difference } from "./lib/geomlibs.js";
-import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, SETTINGS } from "./core.js?v=13";
+import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, SETTINGS } from "./core.js?v=14";
 
 const NOMINATIM = "https://nominatim.openstreetmap.org/search";
 const OVERPASS = [
@@ -16,6 +16,18 @@ const CADASTRE = "/arcgis/rest/services/public/NSW_Cadastre/MapServer/9/query";
 const NSW_BUILDINGS = "/arcgis/rest/services/sixmaps/LPIMap/MapServer/66/query";
 const DEM = "/arcgis/rest/services/public/NSW_5M_Elevation/ImageServer/getSamples";
 const NSW_ADDR = "https://portal.spatial.nsw.gov.au/server/rest/services/NSW_Geocoded_Addressing_Theme/FeatureServer/1/query";
+// Overture Maps buildings (GeoParquet on public S3). Australia sits in these files of the release;
+// the app reads only their summaries, then only the chunks that cover the site.
+const OVERTURE = {
+  base: "https://overturemaps-us-west-2.s3.us-west-2.amazonaws.com/release/2026-11-18.0/theme=buildings/type=building/",
+  files: [
+    ["part-00329-176d73e4-59c8-5366-8095-9b062b24675c-c000.zstd.parquet", 686415170],
+    ["part-00331-1f8a73ae-ed0c-585e-b8eb-c2bdc7b3007a-c000.zstd.parquet", 608478823],
+    ["part-00330-2f91d62b-13ca-58f1-99f2-d572aedbc628-c000.zstd.parquet", 559275147],
+    ["part-00328-6f883c16-ff93-581c-b5a0-6bcb84e35741-c000.zstd.parquet", 600051437],
+    ["part-00320-d6b15a0a-5be0-5ff3-b551-fe6c71e76d1f-c000.zstd.parquet", 499798411],
+  ],
+};
 const ABBR = { ST: "STREET", RD: "ROAD", AVE: "AVENUE", AV: "AVENUE", PDE: "PARADE", HWY: "HIGHWAY", LN: "LANE", PL: "PLACE",
   CRES: "CRESCENT", CR: "CRESCENT", DR: "DRIVE", TCE: "TERRACE", CT: "COURT", CCT: "CIRCUIT", BVD: "BOULEVARD", BLVD: "BOULEVARD",
   CL: "CLOSE", SQ: "SQUARE", ESP: "ESPLANADE", GR: "GROVE", HTS: "HEIGHTS", WY: "WAY", PKWY: "PARKWAY", MWY: "MOTORWAY" };
@@ -148,7 +160,7 @@ $("fillLots").addEventListener("change", () => state.osm && rebuildModel());
 const include = () => Object.fromEntries([...document.querySelectorAll(".checks input")].map((c) => [c.dataset.k, c.checked]));
 
 function invalidate() {
-  state.osm = state.cad = state.nswb = state.terrain = state.addrPts = state.model = null;
+  state.osm = state.cad = state.nswb = state.terrain = state.addrPts = state.ovt = state.model = null;
   overlay.clearLayers();
   $("download").disabled = true; $("statsBox").hidden = true; $("legend").hidden = true;
 }
@@ -278,6 +290,44 @@ async function fetchAddressPoints(site, radius) {
   return pts;
 }
 
+let PQ = null;
+const ovtMeta = new Map();
+async function fetchOverture({ lat, lon }, radius) {
+  PQ ||= await import("./lib/parquet.js");
+  const dl = radius / 111320, dn = radius / (111320 * Math.cos(lat * Math.PI / 180));
+  const bb = [lon - dn, lon + dn, lat - dl, lat + dl];
+  const out = [];
+  await Promise.all(OVERTURE.files.map(async ([name, size]) => {
+    const url = OVERTURE.base + name;
+    if (!ovtMeta.has(url)) {
+      const buf = await PQ.asyncBufferFromUrl({ url, byteLength: size });
+      ovtMeta.set(url, { buf, md: await PQ.parquetMetadataAsync(buf) });
+    }
+    const { buf, md } = ovtMeta.get(url);
+    const cols = md.row_groups[0].columns.map((c) => c.meta_data.path_in_schema.join("."));
+    const ix = ["bbox.xmin", "bbox.xmax", "bbox.ymin", "bbox.ymax"].map((n) => cols.indexOf(n));
+    let start = 0;
+    for (const rg of md.row_groups) {
+      const n = Number(rg.num_rows);
+      const st = ix.map((j) => rg.columns[j].meta_data.statistics || {});
+      const v = (s, k) => Number(s[k + "_value"] ?? s[k]);
+      if (v(st[1], "max") >= bb[0] && v(st[0], "min") <= bb[1] && v(st[3], "max") >= bb[2] && v(st[2], "min") <= bb[3]) {
+        const rows = await PQ.parquetReadObjects({ file: buf, metadata: md, compressors: PQ.compressors,
+          columns: ["id", "bbox", "geometry", "height", "min_height", "num_floors", "roof_shape", "is_underground", "sources"],
+          rowStart: start, rowEnd: start + n });
+        for (const r of rows) {
+          const b = r.bbox;
+          if (b.xmax < bb[0] || b.xmin > bb[1] || b.ymax < bb[2] || b.ymin > bb[3]) continue;
+          out.push({ id: r.id, geometry: r.geometry, height: r.height, min_height: r.min_height, num_floors: r.num_floors,
+            roof_shape: r.roof_shape, is_underground: r.is_underground, dataset: (r.sources || [])[0]?.dataset || "" });
+        }
+      }
+      start += n;
+    }
+  }));
+  return out;
+}
+
 async function fetchTerrain(site, radius) {
   const plan = terrainSamplePlan(site, radius);
   const values = new Array(plan.points.length).fill(null);
@@ -314,6 +364,7 @@ async function build() {
     { key: "terrain", label: "Terrain (NSW elevation)", weight: 30 },
     { key: "cad", label: "Lot boundaries (NSW cadastre)", weight: 10 },
     { key: "nswb", label: "Extra NSW building outlines", weight: 10 },
+    { key: "ovt", label: "Overture footprints (aerial ML)", weight: 15 },
     { key: "addr", label: "NSW address points (for gap filling)", weight: 5 },
     { key: "geom", label: "Building geometry", weight: 10 },
     { key: "preview", label: "3D preview", weight: 5 },
@@ -326,14 +377,15 @@ async function build() {
       (e) => { progress.set(key, "fail", "skipped"); log(`  ${key} failed: ${e.message}`, true); if (!soft) throw e; return null; });
   };
   try {
-    const [osm, terrain, cad, nswb, addrPts] = await Promise.all([
+    const [osm, terrain, cad, nswb, addrPts, ovt] = await Promise.all([
       track("osm", fetchOsm(state.site, state.radius), false, (v) => `${v.elements.length} features`),
       track("terrain", fetchTerrain(state.site, state.radius)),
       track("cad", fetchCadastre(state.site, state.radius), true, (v) => `${v.features?.length || 0} lots`),
       track("nswb", fetchNswBuildings(state.site, state.radius), true, (v) => `${v.features?.length || 0} outlines`),
       track("addr", fetchAddressPoints(state.site, state.radius), true, (v) => `${v.length} addresses`),
+      track("ovt", fetchOverture(state.site, state.radius), true, (v) => `${v.length} footprints`),
     ]);
-    Object.assign(state, { osm, cad, nswb, terrain, addrPts });
+    Object.assign(state, { osm, cad, nswb, terrain, addrPts, ovt });
     log(`  OpenStreetMap: ${osm.elements.length} features` + (cad ? ` · Lots: ${cad.features?.length || 0}` : "") +
       (nswb ? ` · NSW outlines: ${nswb.features?.length || 0}` : "") + (terrain ? ` · Terrain: ${terrain.nx}×${terrain.ny} @ ${terrain.step} m` : ""));
     progress.set("geom", "run", "working…"); await nextFrame();
@@ -352,7 +404,7 @@ $("build").addEventListener("click", build);
 function rebuildModel(draw = true) {
   state.model = processData(state.osm, state.cad, state.site,
     { mode: state.mode, radius: state.radius, fillFromLots: $("fillLots").checked, addrPts: state.addrPts },
-    { union, intersection, difference, earcut }, state.terrain, state.nswb);
+    { union, intersection, difference, earcut }, state.terrain, state.nswb, state.ovt);
   state.model.warnings.forEach((w) => log("  " + w, true));
   showStats();
   if (draw) renderPreview();
@@ -365,6 +417,7 @@ function showStats() {
     ['<span class="sw" style="background:var(--lev)"></span>Buildings, from levels', s.FromLevels],
     ['<span class="sw" style="background:var(--est)"></span>Buildings, estimated', s.Estimated],
     ['<span class="sw" style="background:var(--nsw)"></span>Extra NSW outlines', s.NSW],
+    ['<span class="sw" style="background:var(--ovt)"></span>Overture footprints', s.Ovt || 0],
     ['<span class="sw" style="background:var(--lot)"></span>Lot-based estimates', s.Lot || 0],
     ["3D building parts", s.parts], ["Roads", s.roads], ["Footpaths", s.paths], ["Rail lines", s.rail],
     ["Tunnels (tubes)", s.tunnels], ["Bridges", s.bridges], ["Trees", s.trees], ["Lots", s.lots],
@@ -428,10 +481,10 @@ const MAT = {};
 // preview colours per theme, all derived from the Harris Workspace palette
 const PALETTE = {
   light: { bg: "#ebe6de", ground: "#e4ddd1", road: "#b5ada2", tag: "#cfc8bd", lev: "#e2dcd2", est: "#e9b98a", nsw: "#d99b78",
-    lot: "#efe0c8", part: "#d6d0c6", bridge: "#9c9389", rtun: "#8f9fd6", railg: "#a8998a", railb: "#8c7e70", railt: "#d9786f",
+    lot: "#efe0c8", ovt: "#d8bf9f", part: "#d6d0c6", bridge: "#9c9389", rtun: "#8f9fd6", railg: "#a8998a", railb: "#8c7e70", railt: "#d9786f",
     tree: "#9fb08f", edge: "#5e5750", lotline: "#8c8378", site: "#c4271c", path: "#a8998a", kerb: "#7d756b" },
   dark: { bg: "#110f0e", ground: "#2a2622", road: "#4a443e", tag: "#6b645b", lev: "#5a544c", est: "#a9703c", nsw: "#94603f",
-    lot: "#6e5c44", part: "#625c55", bridge: "#585149", rtun: "#5068b8", railg: "#5e5146", railb: "#6b5b4c", railt: "#c0544a",
+    lot: "#6e5c44", ovt: "#7d6a52", part: "#625c55", bridge: "#585149", rtun: "#5068b8", railg: "#5e5146", railb: "#6b5b4c", railt: "#c0544a",
     tree: "#4f6145", edge: "#14110f", lotline: "#7a7369", site: "#ff5c50", path: "#7a6b5c", kerb: "#918a80" },
 };
 function themeMaterials() {
@@ -442,6 +495,7 @@ function themeMaterials() {
   set("Context::Buildings::Height estimated", P.est);
   set("Context::Buildings::NSW footprint, height estimated", P.nsw);
   set("Context::Buildings::Lot-based estimate (no footprint data)", P.lot);
+  set("Context::Buildings::Overture footprint (aerial ML), height estimated", P.ovt);
   set("Context::Buildings::Parts (3D detail)", P.part);
   set("Context::Terrain", P.ground);
   set("Context::Roads::Road surface", P.road, { polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });

@@ -49,6 +49,7 @@ export const LAYERS = [
   ["Context::Buildings::Height from levels", [160, 160, 160]],
   ["Context::Buildings::Height estimated", [230, 150, 60]],
   ["Context::Buildings::NSW footprint, height estimated", [215, 120, 70]],
+  ["Context::Buildings::Overture footprint (aerial ML), height estimated", [200, 150, 105]],
   ["Context::Buildings::Lot-based estimate (no footprint data)", [235, 190, 120]],
   ["Context::Buildings::Parts (3D detail)", [140, 140, 150]],
   ["Context::Buildings::Outlines replaced by parts", [200, 200, 200]],
@@ -370,7 +371,7 @@ function smooth(values, win) {
 // osm: Overpass JSON; cad: NSW cadastre ArcGIS JSON (outSR 4326) or null;
 // terrain: makeTerrain() result or null; nswb: NSW Building_Large ArcGIS JSON or null
 // site: {lat, lon, label}; opts: {mode, radius}; libs: {union, earcut}
-export function processData(osm, cad, site, opts, libs, terrain = null, nswb = null) {
+export function processData(osm, cad, site, opts, libs, terrain = null, nswb = null, ovt = null) {
   const S = SETTINGS;
   const [siteE, siteN] = llToMga(site.lat, site.lon);
   let baseE = 0, baseN = 0;
@@ -388,7 +389,7 @@ export function processData(osm, cad, site, opts, libs, terrain = null, nswb = n
     meta: { siteE, siteN, baseE, baseN, mode: opts.mode, label: site.label, site: sitePt, zone: S.MGA_ZONE,
       siteZ: zAt(sitePt[0], sitePt[1]), hasTerrain: !!terrain },
     buildings: [], centrelines: [], paths: [], railLines: [], kerbs: [], meshes: [], trees: [], lots: [],
-    stats: { Tagged: 0, FromLevels: 0, Estimated: 0, NSW: 0, Lot: 0, parts: 0, roads: 0, paths: 0, rail: 0, tunnels: 0, bridges: 0, trees: 0, lots: 0 },
+    stats: { Tagged: 0, FromLevels: 0, Estimated: 0, NSW: 0, Ovt: 0, Lot: 0, parts: 0, roads: 0, paths: 0, rail: 0, tunnels: 0, bridges: 0, trees: 0, lots: 0 },
     siteLot: null, warnings: [],
   };
   const addMesh = (layer, mesh, attrs = {}) => { if (mesh && mesh.f.length) model.meshes.push({ layer, mesh, attrs }); };
@@ -444,6 +445,34 @@ export function processData(osm, cad, site, opts, libs, terrain = null, nswb = n
           attrs: { source: "NSW Spatial Services topographic (Building_Large)", name: (f.attributes || {}).generalname,
             height_m: r2(h.top), height_source: "Estimated", ground_rl: r2(z.ground), top_rl: r2(z.z1) } });
         model.stats.NSW++;
+      }
+    }
+  }
+
+  // ---- Overture Maps footprints (Microsoft / Google / Esri aerial ML) where OSM and NSW have nothing
+  if (Array.isArray(ovt) && ovt.length) {
+    const have = model.buildings.map((b) => ({ ring: b.ring, c: centroid(b.ring) }));
+    for (const f of ovt) {
+      if (f.dataset === "OpenStreetMap" || f.is_underground) continue;      // OSM ones are already in the model
+      const g = f.geometry; if (!g) continue;
+      const polys = g.type === "Polygon" ? [g.coordinates] : g.type === "MultiPolygon" ? g.coordinates : [];
+      for (const poly of polys) {
+        const ring = cleanRing(poly[0].map(([x, y]) => P(y, x)));
+        if (!ring) continue;
+        const area = Math.abs(signedArea(ring));
+        if (area < 12 || area > 60000) continue;
+        const c = centroid(ring);
+        if (have.some((h) => pointInRing(c, h.ring) || pointInRing(h.c, ring))) continue;
+        const S = SETTINGS.STOREY_HEIGHT_M;
+        const h = f.height > 0 ? { base: f.min_height || 0, top: f.height, source: "Tagged" }
+          : f.num_floors > 0 ? { base: 0, top: f.num_floors * S, source: "FromLevels" }
+          : { base: 0, top: SETTINGS.FALLBACK_LEVELS * S, source: "Estimated" };
+        const z = place(ring, h);
+        model.buildings.push({ ring, ...z, source: "Ovt", layer: "Context::Buildings::Overture footprint (aerial ML), height estimated",
+          attrs: { source: `Overture Maps (${f.dataset})`, overture_id: f.id, height_m: r2(h.top), height_source: h.source,
+            roof_shape: f.roof_shape, ground_rl: r2(z.ground), top_rl: r2(z.z1) } });
+        have.push({ ring, c });
+        model.stats.Ovt++;
       }
     }
   }

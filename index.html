@@ -22,7 +22,7 @@
     --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s6: 24px; --s8: 32px;
     --r-sm: 2px; --r-md: 4px; --r-lg: 8px;
     /* data colours (building height confidence) */
-    --tag: #8c8378; --lev: #b9b0a4; --est: #d98a3d; --nsw: #c97a52; --lot: #e8c9a0;
+    --tag: #8c8378; --lev: #b9b0a4; --est: #d98a3d; --nsw: #c97a52; --lot: #e8c9a0; --ovt: #c9ab88;
   }
   [data-theme="dark"] {
     --surface-paper: #171513; --surface-raised: #201d1a; --surface-sunken: #110f0e;
@@ -31,7 +31,7 @@
     --red: #ff5c50; --red-print: #ff5a4a; --red-soft: #3a1d1a; --on-red: #1a1410;
     --blue: #7397ff; --blue-soft: #1c2540; --on-blue: #1a1410;
     --shadow-pop: 0 8px 24px rgba(0,0,0,0.5);
-    --tag: #7a7369; --lev: #a49b8f; --est: #d98a3d; --nsw: #b86d47; --lot: #8f7552;
+    --tag: #7a7369; --lev: #a49b8f; --est: #d98a3d; --nsw: #b86d47; --lot: #8f7552; --ovt: #7d6a52;
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; background: var(--surface-paper); color: var(--ink);
@@ -205,7 +205,7 @@
 
     <footer>
       Data © <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap contributors</a> (ODbL) ·
-      Lot boundaries, terrain, aerials and extra outlines © NSW Spatial Services (CC BY 4.0). Heights are approximate; orange = estimated. Tunnel depths are approximate.
+      Lot boundaries, terrain, aerials and extra outlines © NSW Spatial Services (CC BY 4.0). Extra footprints © Overture Maps Foundation (Microsoft, Esri, Google; ODbL/CDLA). Heights are approximate; orange = estimated. Tunnel depths are approximate.
     </footer>
   </aside>
 
@@ -226,6 +226,7 @@
         <div><span class="sw" style="background:var(--lev)"></span>Height from levels</div>
         <div><span class="sw" style="background:var(--est)"></span>Height estimated</div>
         <div><span class="sw" style="background:var(--nsw)"></span>NSW outline, estimated</div>
+        <div><span class="sw" style="background:var(--ovt)"></span>Aerial ML footprint</div>
         <div><span class="sw" style="background:var(--lot)"></span>Lot-based estimate</div>
       </div>
       <div class="busy" id="busy" role="status" aria-live="polite">
@@ -240,6 +241,6 @@
 </div>
 
 <script src="lib/leaflet/leaflet.js"></script>
-<script type="module" src="app.js?v=13"></script>
+<script type="module" src="app.js?v=14"></script>
 </body>
 </html>
