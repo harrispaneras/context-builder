@@ -22,7 +22,7 @@
     --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s6: 24px; --s8: 32px;
     --r-sm: 2px; --r-md: 4px; --r-lg: 8px;
     /* data colours (building height confidence) */
-    --tag: #8c8378; --lev: #b9b0a4; --est: #d98a3d; --nsw: #c97a52; --lot: #e8c9a0; --ovt: #c9ab88;
+    --tag: #8c8378; --lev: #b9b0a4; --est: #d98a3d; --nsw: #c97a52; --lot: #e8c9a0; --ovt: #c9ab88; --lidar: #a9a49c;
   }
   [data-theme="dark"] {
     --surface-paper: #171513; --surface-raised: #201d1a; --surface-sunken: #110f0e;
@@ -31,7 +31,7 @@
     --red: #ff5c50; --red-print: #ff5a4a; --red-soft: #3a1d1a; --on-red: #1a1410;
     --blue: #7397ff; --blue-soft: #1c2540; --on-blue: #1a1410;
     --shadow-pop: 0 8px 24px rgba(0,0,0,0.5);
-    --tag: #7a7369; --lev: #a49b8f; --est: #d98a3d; --nsw: #b86d47; --lot: #8f7552; --ovt: #7d6a52;
+    --tag: #7a7369; --lev: #a49b8f; --est: #d98a3d; --nsw: #b86d47; --lot: #8f7552; --ovt: #7d6a52; --lidar: #8a857d;
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; background: var(--surface-paper); color: var(--ink);
@@ -80,6 +80,11 @@
   .sw { display: inline-block; width: 10px; height: 10px; border-radius: var(--r-sm); margin-right: var(--s2); vertical-align: -1px; flex: none; }
   #log { color: var(--ink-muted); font-size: 12px; line-height: 18px; white-space: pre-wrap; max-height: 140px; overflow-y: auto; overflow-wrap: anywhere; }
   #log .err { color: var(--red); }
+  .drop { display: flex; align-items: center; justify-content: center; text-align: center; margin-top: var(--s3);
+    min-height: 64px; padding: var(--s3); border: 1px dashed var(--line-strong); border-radius: var(--r-md);
+    background: var(--surface-raised); color: var(--ink-muted); font-size: 13px; line-height: 18px; cursor: pointer; }
+  .drop:hover, .drop.over { border-color: var(--blue); color: var(--blue); background: var(--blue-soft); }
+  .drop.done { border-style: solid; color: var(--ink); }
   .links { display: flex; flex-wrap: wrap; gap: var(--s2); }
   .links a { font-size: 13px; color: var(--blue); text-decoration: none; border: 1px solid var(--line); border-radius: var(--r-sm);
     padding: var(--s1) var(--s2); background: var(--surface-raised); }
@@ -186,6 +191,17 @@
       <button class="secondary" id="download" disabled>Download .3dm</button>
     </section>
 
+    <section id="lidarBox">
+      <label class="k">LiDAR: measured heights and roofs</label>
+      <div class="hint" style="margin-top:0">Download the classified point cloud (.laz) covering your site from
+        <a href="https://elevation.fsdf.org.au/" target="_blank" rel="noopener" style="color:var(--blue)">ELVIS</a>, then add it here.
+        <span id="lidarTiles"></span></div>
+      <label class="drop" id="lidarDrop">
+        <input type="file" id="lidarFile" accept=".laz,.las" multiple hidden>
+        <span id="lidarDropText">Drop .laz / .las tiles here, or click to choose</span>
+      </label>
+    </section>
+
     <section id="siteInfo" hidden>
       <label class="k">Site</label>
       <div class="coords" id="coords"></div>
@@ -222,6 +238,7 @@
       <label class="xray" id="xrayBox"><input type="checkbox" id="xray"> X-ray ground (see tunnels)</label>
       <div class="legend" id="legend" hidden>
         <span class="label">Building heights</span>
+        <div><span class="sw" style="background:var(--lidar)"></span>LiDAR measured</div>
         <div><span class="sw" style="background:var(--tag)"></span>Height tagged</div>
         <div><span class="sw" style="background:var(--lev)"></span>Height from levels</div>
         <div><span class="sw" style="background:var(--est)"></span>Height estimated</div>
@@ -241,6 +258,6 @@
 </div>
 
 <script src="lib/leaflet/leaflet.js"></script>
-<script type="module" src="app.js?v=14"></script>
+<script type="module" src="app.js?v=15"></script>
 </body>
 </html>

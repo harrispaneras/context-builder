@@ -13,4 +13,6 @@ The map can switch to NSW or Esri aerial imagery, with links to Google Maps, Str
 
 Runs entirely in the browser. Data © OpenStreetMap contributors (ODbL); NSW Cadastre © NSW Spatial Services (CC BY 4.0).
 
+**LiDAR (optional, most detail):** drop the classified point cloud tile(s) (.laz) from ELVIS (elevation.fsdf.org.au) onto the app. It aligns the points to the footprints, measures every building's real height and builds its roof surface from the points (exported as meshes on the "LiDAR measured" layer). Everything runs in your browser.
+
 `Context_Builder_v1.py` is the earlier v1 as a Rhino 8 script (no terrain or tunnels yet).

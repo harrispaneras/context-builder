@@ -809,7 +809,7 @@ export function build3dm(rhino, model) {
   };
 
   for (const b of model.buildings) {
-    const geom = rhino.Extrusion.create(curve3(b.ring.map((p) => [p[0], p[1], b.z0])), b.z1 - b.z0, true);
+    const geom = b.mesh ? toRhinoMesh(rhino, b.mesh) : rhino.Extrusion.create(curve3(b.ring.map((p) => [p[0], p[1], b.z0])), b.z1 - b.z0, true);
     if (geom) objects.add(geom, attrs(b.layer, b.attrs));
   }
   for (const c of model.centrelines) objects.add(curve3(c.pts3), attrs("Context::Roads::Centrelines", c.attrs));
@@ -855,4 +855,185 @@ function toRhinoMesh(rhino, data) {
   T(mesh, "normals").computeNormals();
   mesh.compact();
   return mesh;
+}
+
+// ======================================================================= LiDAR
+// cloud: {n, x, y, z, c} in MGA (file coordinates); libs: {Delaunator, earcut}
+// Measures each footprint from the point cloud: real height, and a roof surface + walls mesh.
+export const LIDAR_LAYER = "Context::Buildings::LiDAR measured (height + roof)";
+LAYERS.splice(LAYERS.findIndex(([p]) => p === "Context::Buildings::Height tagged"), 0, [LIDAR_LAYER, [150, 150, 160]]);
+
+export function applyLidar(model, cloud, libs, log = () => {}) {
+  const { baseE, baseN } = model.meta;
+  const n = cloud.n;
+  if (!n) return { measured: 0, note: "no points inside the site area" };
+  const hasBuildingClass = (() => { for (let i = 0; i < n; i += 7) if (cloud.c[i] === 6) return true; return false; })();
+  // "above ground" points: building class if the tile is classified, else everything except ground/veg/water/noise
+  const isBld = hasBuildingClass ? (c) => c === 6 : (c) => c !== 2 && c !== 3 && c !== 4 && c !== 5 && c !== 7 && c !== 9 && c !== 18;
+  const X = new Float64Array(n), Y = new Float64Array(n);
+  for (let i = 0; i < n; i++) { X[i] = cloud.x[i] - baseE; Y[i] = cloud.y[i] - baseN; }
+
+  // --- 1. alignment: GDA94-based tiles sit ~1-2 m off GDA2020; find the shift that best fits the footprints
+  const known = model.buildings.filter((b) => b.source !== "Lot" && !b.hasParts);
+  let dx = 0, dy = 0;
+  if (known.length >= 5) {
+    const cell = 0.5;
+    let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+    for (const b of known) for (const p of b.ring) { minx = Math.min(minx, p[0]); miny = Math.min(miny, p[1]); maxx = Math.max(maxx, p[0]); maxy = Math.max(maxy, p[1]); }
+    const W = Math.ceil((maxx - minx) / cell) + 1, H = Math.ceil((maxy - miny) / cell) + 1;
+    if (W * H < 2.5e7) {
+      const mask = new Uint8Array(W * H);
+      for (const b of known) rasterize(b.ring, minx, miny, cell, W, H, mask);
+      const sample = [];
+      const step = Math.max(1, Math.floor(n / 300000));
+      for (let i = 0; i < n; i += step) if (isBld(cloud.c[i])) sample.push(i);
+      let best = -1;
+      for (let sx = -2.5; sx <= 2.5001; sx += 0.25) for (let sy = -2.5; sy <= 2.5001; sy += 0.25) {
+        let score = 0;
+        for (const i of sample) {
+          const gx = Math.floor((X[i] + sx - minx) / cell), gy = Math.floor((Y[i] + sy - miny) / cell);
+          if (gx >= 0 && gy >= 0 && gx < W && gy < H && mask[gy * W + gx]) score++;
+        }
+        if (score > best) { best = score; dx = sx; dy = sy; }
+      }
+      log(`LiDAR aligned to footprints: shift ${dx.toFixed(2)} m E, ${dy.toFixed(2)} m N`);
+    }
+  }
+  for (let i = 0; i < n; i++) { X[i] += dx; Y[i] += dy; }
+
+  // --- 2. spatial index (2 m buckets)
+  const B = 2, buckets = new Map();
+  for (let i = 0; i < n; i++) {
+    const k = Math.floor(X[i] / B) * 100003 + Math.floor(Y[i] / B);
+    let a = buckets.get(k); if (!a) buckets.set(k, (a = [])); a.push(i);
+  }
+  const near = (x0, y0, x1, y1, fn) => {
+    for (let gx = Math.floor(x0 / B); gx <= Math.floor(x1 / B); gx++)
+      for (let gy = Math.floor(y0 / B); gy <= Math.floor(y1 / B); gy++) {
+        const a = buckets.get(gx * 100003 + gy); if (a) for (const i of a) fn(i);
+      }
+  };
+
+  // --- 3. per building
+  let measured = 0;
+  for (const b of model.buildings) {
+    if (b.hasParts) continue;
+    let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+    for (const p of b.ring) { minx = Math.min(minx, p[0]); miny = Math.min(miny, p[1]); maxx = Math.max(maxx, p[0]); maxy = Math.max(maxy, p[1]); }
+    const roofPts = [], groundZ = [];
+    near(minx - 3, miny - 3, maxx + 3, maxy + 3, (i) => {
+      const inside = X[i] >= minx && X[i] <= maxx && Y[i] >= miny && Y[i] <= maxy && pointInRing([X[i], Y[i]], b.ring);
+      if (cloud.c[i] === 2) { if (!inside) groundZ.push(cloud.z[i]); }
+      else if (inside && isBld(cloud.c[i])) roofPts.push(i);
+    });
+    const area = Math.abs(signedArea(b.ring));
+    if (roofPts.length < Math.max(8, area * 0.25)) continue;            // not enough evidence: keep the estimate
+    const ground = groundZ.length >= 5 ? quantile(groundZ, 0.3) : b.ground;
+    const zs = roofPts.map((i) => cloud.z[i]);
+    const top = quantile(zs, 0.97);
+    if (top - ground < 2 || top - ground > 350) continue;
+
+    // roof surface: 1 m grid of max heights inside the footprint, gaps filled, 3x3 median smoothed
+    const cs = 1, W = Math.ceil((maxx - minx) / cs) + 1, H = Math.ceil((maxy - miny) / cs) + 1;
+    let G = new Float32Array(W * H).fill(NaN);
+    for (const i of roofPts) {
+      const k = Math.floor((Y[i] - miny) / cs) * W + Math.floor((X[i] - minx) / cs);
+      if (!(G[k] >= cloud.z[i])) G[k] = cloud.z[i];
+    }
+    for (let pass = 0; pass < 8; pass++) {
+      let empty = 0; const C = G.slice();
+      for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
+        const k = j * W + i; if (!Number.isNaN(C[k])) continue;
+        let s = 0, c = 0;
+        for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
+          const ii = i + di, jj = j + dj;
+          if (ii >= 0 && jj >= 0 && ii < W && jj < H && !Number.isNaN(C[jj * W + ii])) { s += C[jj * W + ii]; c++; }
+        }
+        if (c) G[k] = s / c; else empty++;
+      }
+      if (!empty) break;
+    }
+    G = median3(G, W, H);
+    const roofZ = (x, y) => {
+      const i = Math.min(W - 1, Math.max(0, Math.floor((x - minx) / cs))), j = Math.min(H - 1, Math.max(0, Math.floor((y - miny) / cs)));
+      const v = G[j * W + i];
+      return Number.isNaN(v) ? top : Math.min(Math.max(v, ground + 2), top + 0.5);
+    };
+    const mesh = buildingMesh(b.ring, roofZ, ground - SETTINGS.BUILDING_EMBED_M, libs);
+    if (!mesh) continue;
+    b.mesh = mesh;
+    b.z0 = ground - SETTINGS.BUILDING_EMBED_M; b.z1 = top; b.ground = ground;
+    b.attrs = { ...b.attrs, height_m: r2(top - ground), height_source: "LiDAR", ground_rl: r2(ground), top_rl: r2(top),
+      eave_rl: r2(quantile(zs, 0.15)), lidar_points: roofPts.length, footprint_from: b.attrs.source || b.source };
+    b.layer = LIDAR_LAYER; b.lidar = true;
+    measured++;
+  }
+  model.stats.Lidar = measured;
+  return { measured, shift: [dx, dy], classified: hasBuildingClass };
+}
+
+function quantile(arr, q) {
+  const a = Float64Array.from(arr).sort();
+  return a[Math.min(a.length - 1, Math.max(0, Math.floor(q * (a.length - 1))))];
+}
+function median3(G, W, H) {
+  const out = G.slice(), w = [];
+  for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
+    w.length = 0;
+    for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
+      const ii = i + di, jj = j + dj;
+      if (ii >= 0 && jj >= 0 && ii < W && jj < H) { const v = G[jj * W + ii]; if (!Number.isNaN(v)) w.push(v); }
+    }
+    if (w.length) { w.sort((a, b) => a - b); out[j * W + i] = w[w.length >> 1]; }
+  }
+  return out;
+}
+function rasterize(ring, minx, miny, cell, W, H, mask) {
+  let y0 = Infinity, y1 = -Infinity;
+  for (const p of ring) { y0 = Math.min(y0, p[1]); y1 = Math.max(y1, p[1]); }
+  for (let gy = Math.max(0, Math.floor((y0 - miny) / cell)); gy <= Math.min(H - 1, Math.ceil((y1 - miny) / cell)); gy++) {
+    const y = miny + (gy + 0.5) * cell, xs = [];
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const [xi, yi] = ring[i], [xj, yj] = ring[j];
+      if ((yi > y) !== (yj > y)) xs.push(xi + (y - yi) * (xj - xi) / (yj - yi));
+    }
+    xs.sort((a, b) => a - b);
+    for (let k = 0; k + 1 < xs.length; k += 2)
+      for (let gx = Math.max(0, Math.ceil((xs[k] - minx) / cell - 0.5)); gx <= Math.min(W - 1, Math.floor((xs[k + 1] - minx) / cell - 0.5)); gx++)
+        mask[gy * W + gx] = 1;
+  }
+}
+
+// Closed building mesh: Delaunay roof over edge + interior nodes, walls down to the base, flat floor.
+function buildingMesh(ring, roofZ, z0, libs) {
+  const edge = densify(ring, 1).slice(0, -1);
+  const ne = edge.length;
+  if (ne < 3) return null;
+  const c = centroid(ring);
+  const pull = (p) => { const vx = c[0] - p[0], vy = c[1] - p[1], L = Math.hypot(vx, vy) || 1, d = Math.min(0.6, L * 0.3); return [p[0] + vx / L * d, p[1] + vy / L * d]; };
+  const nodes = edge.slice();
+  let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+  for (const p of ring) { minx = Math.min(minx, p[0]); miny = Math.min(miny, p[1]); maxx = Math.max(maxx, p[0]); maxy = Math.max(maxy, p[1]); }
+  for (let x = Math.ceil(minx) + 0.5; x < maxx; x += 1) for (let y = Math.ceil(miny) + 0.5; y < maxy; y += 1)
+    if (pointInRing([x, y], ring) && edge.every((e) => Math.hypot(e[0] - x, e[1] - y) > 0.5)) nodes.push([x, y]);
+  const flat = new Float64Array(nodes.length * 2);
+  nodes.forEach((p, i) => { flat[2 * i] = p[0]; flat[2 * i + 1] = p[1]; });
+  const tri = new libs.Delaunator(flat).triangles;
+  const v = [], f = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const p = i < ne ? pull(nodes[i]) : nodes[i];           // edges sample the roof just inside the wall
+    v.push(nodes[i][0], nodes[i][1], roofZ(p[0], p[1]));
+  }
+  for (let t = 0; t < tri.length; t += 3) {
+    const a = tri[t], b = tri[t + 1], d = tri[t + 2];
+    const mx = (nodes[a][0] + nodes[b][0] + nodes[d][0]) / 3, my = (nodes[a][1] + nodes[b][1] + nodes[d][1]) / 3;
+    if (pointInRing([mx, my], ring)) f.push([a, b, d]);
+  }
+  // walls + floor
+  const base = v.length / 3;
+  for (let i = 0; i < ne; i++) v.push(edge[i][0], edge[i][1], z0);
+  for (let i = 0; i < ne; i++) { const j = (i + 1) % ne; f.push([i, j, base + j, base + i]); }
+  const fl = libs.earcut(edge.flat());
+  for (let t = 0; t < fl.length; t += 3) f.push([base + fl[t], base + fl[t + 2], base + fl[t + 1]]);
+  return { v, f };
 }

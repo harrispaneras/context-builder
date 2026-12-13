@@ -1,8 +1,9 @@
 // Context Builder - web app (v2)
 import * as THREE from "./lib/three.module.min.js";
 import { OrbitControls } from "./lib/OrbitControls.js";
-import { earcut, union, intersection, difference } from "./lib/geomlibs.js";
-import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, SETTINGS } from "./core.js?v=14";
+import { earcut, union, intersection, difference, Delaunator } from "./lib/geomlibs.js";
+import { readPoints, parseHeader } from "./lidar.js?v=15";
+import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, applyLidar, LIDAR_LAYER, SETTINGS } from "./core.js?v=15";
 
 const NOMINATIM = "https://nominatim.openstreetmap.org/search";
 const OVERPASS = [
@@ -161,6 +162,7 @@ const include = () => Object.fromEntries([...document.querySelectorAll(".checks 
 
 function invalidate() {
   state.osm = state.cad = state.nswb = state.terrain = state.addrPts = state.ovt = state.model = null;
+  state.cloud = null; setLidarText();
   overlay.clearLayers();
   $("download").disabled = true; $("statsBox").hidden = true; $("legend").hidden = true;
 }
@@ -406,6 +408,7 @@ function rebuildModel(draw = true) {
     { mode: state.mode, radius: state.radius, fillFromLots: $("fillLots").checked, addrPts: state.addrPts },
     { union, intersection, difference, earcut }, state.terrain, state.nswb, state.ovt);
   state.model.warnings.forEach((w) => log("  " + w, true));
+  if (state.cloud) applyLidar(state.model, state.cloud, { Delaunator, earcut });
   showStats();
   if (draw) renderPreview();
 }
@@ -413,6 +416,7 @@ function rebuildModel(draw = true) {
 function showStats() {
   const s = state.model.stats, m = state.model.meta;
   const rows = [
+    ...(s.Lidar ? [['<span class="sw" style="background:var(--lidar)"></span>LiDAR measured (height + roof)', s.Lidar]] : []),
     ['<span class="sw" style="background:var(--tag)"></span>Buildings, height tagged', s.Tagged],
     ['<span class="sw" style="background:var(--lev)"></span>Buildings, from levels', s.FromLevels],
     ['<span class="sw" style="background:var(--est)"></span>Buildings, estimated', s.Estimated],
@@ -481,10 +485,10 @@ const MAT = {};
 // preview colours per theme, all derived from the Harris Workspace palette
 const PALETTE = {
   light: { bg: "#ebe6de", ground: "#e4ddd1", road: "#b5ada2", tag: "#cfc8bd", lev: "#e2dcd2", est: "#e9b98a", nsw: "#d99b78",
-    lot: "#efe0c8", ovt: "#d8bf9f", part: "#d6d0c6", bridge: "#9c9389", rtun: "#8f9fd6", railg: "#a8998a", railb: "#8c7e70", railt: "#d9786f",
+    lot: "#efe0c8", ovt: "#d8bf9f", lidar: "#d9d5ce", part: "#d6d0c6", bridge: "#9c9389", rtun: "#8f9fd6", railg: "#a8998a", railb: "#8c7e70", railt: "#d9786f",
     tree: "#9fb08f", edge: "#5e5750", lotline: "#8c8378", site: "#c4271c", path: "#a8998a", kerb: "#7d756b" },
   dark: { bg: "#110f0e", ground: "#2a2622", road: "#4a443e", tag: "#6b645b", lev: "#5a544c", est: "#a9703c", nsw: "#94603f",
-    lot: "#6e5c44", ovt: "#7d6a52", part: "#625c55", bridge: "#585149", rtun: "#5068b8", railg: "#5e5146", railb: "#6b5b4c", railt: "#c0544a",
+    lot: "#6e5c44", ovt: "#7d6a52", lidar: "#77726b", part: "#625c55", bridge: "#585149", rtun: "#5068b8", railg: "#5e5146", railb: "#6b5b4c", railt: "#c0544a",
     tree: "#4f6145", edge: "#14110f", lotline: "#7a7369", site: "#ff5c50", path: "#7a6b5c", kerb: "#918a80" },
 };
 function themeMaterials() {
@@ -496,6 +500,7 @@ function themeMaterials() {
   set("Context::Buildings::NSW footprint, height estimated", P.nsw);
   set("Context::Buildings::Lot-based estimate (no footprint data)", P.lot);
   set("Context::Buildings::Overture footprint (aerial ML), height estimated", P.ovt);
+  set(LIDAR_LAYER, P.lidar);
   set("Context::Buildings::Parts (3D detail)", P.part);
   set("Context::Terrain", P.ground);
   set("Context::Roads::Road surface", P.road, { polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
@@ -544,6 +549,12 @@ function renderPreview() {
 
   if (inc.buildings) for (const b of m.buildings) {
     if (b.hasParts) continue;
+    if (b.mesh) {
+      const geo = meshGeometry(b.mesh, o);
+      group.add(new THREE.Mesh(geo, MAT[b.layer]));
+      group.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo, 28), MAT.edge));
+      continue;
+    }
     const shape = new THREE.Shape(b.ring.slice(0, -1).map((p) => new THREE.Vector2(p[0] - o[0], p[1] - o[1])));
     const geo = new THREE.ExtrudeGeometry(shape, { depth: b.z1 - b.z0, bevelEnabled: false });
     const mesh = new THREE.Mesh(geo, MAT[b.layer] || MAT["Context::Buildings::Height tagged"]);
@@ -627,3 +638,63 @@ $("download").addEventListener("click", download);
 
 // restore the last theme used (dark sits better next to Rhino / Revit dark UIs)
 try { const t = localStorage.getItem("cb-theme"); if (t === "dark") applyTheme("dark"); } catch (e) { /* storage unavailable */ }
+
+// ------------------------------------------------------------------ LiDAR
+let lazPromise = null;
+const lazFactory = () => (lazPromise ||= import("./lib/lazperf.js").then((m) =>
+  m.default({ locateFile: (f) => new URL("./lib/" + f, location.href).href })));
+
+function setLidarText() {
+  const t = $("lidarTiles");
+  if (!state.site) { t.textContent = ""; return; }
+  const [e, n] = llToMga(state.site.lat, state.site.lon);
+  t.innerHTML = ` Your site is at <span class="data">E ${(e / 1000).toFixed(2)} km, N ${(n / 1000).toFixed(2)} km</span> (MGA56): pick the tile(s) covering the ${state.radius} m radius.`;
+  if (!state.cloud) { $("lidarDrop").classList.remove("done"); $("lidarDropText").textContent = "Drop .laz / .las tiles here, or click to choose"; }
+}
+
+async function loadLidar(files) {
+  if (!files.length) return;
+  if (!state.model) { log("Build the context first, then add LiDAR.", true); return; }
+  const [E, N] = llToMga(state.site.lat, state.site.lon);
+  const R = state.radius * 1.25;
+  const box = { xmin: E - R, xmax: E + R, ymin: N - R, ymax: N + R };
+  progress.start("Reading LiDAR…", [
+    ...[...files].map((f, i) => ({ key: "f" + i, label: f.name, weight: 80 / files.length })),
+    { key: "fit", label: "Aligning and measuring buildings", weight: 15 },
+    { key: "preview", label: "3D preview", weight: 5 },
+  ]);
+  const parts = [];
+  try {
+    for (const [i, f] of [...files].entries()) {
+      progress.set("f" + i, "run", "reading file…");
+      const buf = await f.arrayBuffer();
+      const h = parseHeader(buf);
+      const cloud = await readPoints(buf, box, lazFactory, (p) => progress.set("f" + i, "run", `${Math.round(p * 100)}%`, p));
+      progress.set("f" + i, cloud.n ? "ok" : "fail", cloud.n ? `${(cloud.n / 1e6).toFixed(2)} M pts` : "outside site");
+      log(`  ${f.name}: ${h.count.toLocaleString()} points, ${cloud.n.toLocaleString()} near the site` + (h.datum !== "unknown" ? `, ${h.datum}` : ""));
+      if (cloud.n) parts.push(cloud);
+    }
+    if (!parts.length) throw new Error("None of these tiles cover the site. Check the E/N shown above.");
+    const n = parts.reduce((s, c) => s + c.n, 0);
+    const merged = { n, x: new Float64Array(n), y: new Float64Array(n), z: new Float32Array(n), c: new Uint8Array(n) };
+    let k = 0;
+    for (const c of parts) { merged.x.set(c.x, k); merged.y.set(c.y, k); merged.z.set(c.z, k); merged.c.set(c.c, k); k += c.n; }
+    state.cloud = merged;
+    progress.set("fit", "run", "working…"); await nextFrame();
+    rebuildModel(false);
+    const s = state.model.stats.Lidar || 0;
+    progress.set("fit", "ok", `${s} buildings measured`);
+    progress.set("preview", "run", "drawing…"); await nextFrame();
+    renderPreview(); progress.set("preview", "ok");
+    $("lidarDrop").classList.add("done");
+    $("lidarDropText").textContent = `${files.length} tile${files.length > 1 ? "s" : ""} loaded · ${s} buildings measured`;
+    log(`LiDAR: ${s} buildings now have measured heights and roof shapes.`);
+    await new Promise((r) => setTimeout(r, 600));
+  } catch (e) { log("LiDAR: " + e.message, true); console.error(e); await new Promise((r) => setTimeout(r, 1500)); }
+  progress.stop();
+}
+$("lidarFile").addEventListener("change", (e) => loadLidar(e.target.files));
+const drop = $("lidarDrop");
+drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); loadLidar(e.dataTransfer.files); });
