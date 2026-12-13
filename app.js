@@ -2,7 +2,7 @@
 import * as THREE from "./lib/three.module.min.js";
 import { OrbitControls } from "./lib/OrbitControls.js";
 import { earcut, union } from "./lib/geomlibs.js";
-import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, SETTINGS } from "./core.js?v=9";
+import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, SETTINGS } from "./core.js?v=10";
 
 const NOMINATIM = "https://nominatim.openstreetmap.org/search";
 const OVERPASS = [
@@ -257,9 +257,9 @@ async function fetchAddressPoints(site, radius) {
   const pts = [];
   for (let page = 0; page < 5; page++) {
     const res = await (await fetch(NSW_ADDR + "?" + new URLSearchParams({
-      geometry: envelope(site, radius), geometryType: "esriGeometryEnvelope", inSR: 4326, outSR: 4326,
+      geometry: envelope(site, Math.min(radius, 250)), geometryType: "esriGeometryEnvelope", inSR: 4326, outSR: 4326,
       spatialRel: "esriSpatialRelIntersects", outFields: "rid", returnGeometry: "true", f: "json",
-      resultOffset: page * 2000, resultRecordCount: 2000 }))).json();
+      resultOffset: page * 2000, resultRecordCount: 2000 }), {}, 20000)).json();
     if (res.error) throw new Error(res.error.message || "address service error");
     for (const f of res.features || []) pts.push([f.geometry.y, f.geometry.x]);
     if (!res.exceededTransferLimit && (res.features || []).length < 2000) break;

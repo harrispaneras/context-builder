@@ -293,14 +293,29 @@ export function offsetPolyline(pts, d) {
   });
   return out;
 }
+const snap = (p) => [Math.round(p[0] * 100) / 100, Math.round(p[1] * 100) / 100];
+// robust union: snapped coordinates; if the whole set fails, merge in groups and skip any group that still fails
+export function safeUnion(union, polys, warnings) {
+  if (!polys.length) return [];
+  try { return union(...polys); } catch (e) { /* fall through */ }
+  const parts = [];
+  for (let i = 0; i < polys.length; i += 40) {
+    try { parts.push(union(...polys.slice(i, i + 40))); } catch (e) { warnings && warnings.push("some road pieces could not be merged"); }
+  }
+  let acc = [];
+  for (const p of parts) {
+    try { acc = acc.length ? union(acc, p) : p; } catch (e) { acc = acc.concat(p); }
+  }
+  return acc;
+}
 export function roadPolygons(pts, width) {
   const h = width / 2, polys = [];
   for (let i = 0; i < pts.length - 1; i++) {
     const seg = [pts[i], pts[i + 1]];
     const L = offsetPolyline(seg, h), R = offsetPolyline(seg, -h);
-    polys.push([[L[0], L[1], R[1], R[0], L[0]]]);
+    polys.push([[L[0], L[1], R[1], R[0], L[0]].map(snap)]);
   }
-  for (let i = 1; i < pts.length - 1; i++) polys.push([octagon(pts[i], h)]);
+  for (let i = 1; i < pts.length - 1; i++) polys.push([octagon(pts[i], h).map(snap)]);
   return polys;
 }
 function octagon(c, r) {
@@ -491,11 +506,7 @@ export function processData(osm, cad, site, opts, libs, terrain = null, nswb = n
     }
   }
 
-  let roadMerged = [];
-  if (roadPolys.length && libs && libs.union) {
-    try { roadMerged = libs.union(...roadPolys); }
-    catch (e) { model.warnings.push("Road merge failed: " + e.message); }
-  }
+  const roadMerged = libs && libs.union ? safeUnion(libs.union, roadPolys, model.warnings) : [];
   for (const poly of roadMerged) for (const r of poly) model.kerbs.push(drape(r, 0.08));
 
   if (terrain) addMesh("Context::Terrain", terrainMesh(sitePt, opts.radius || 200, zAt), { source: "NSW 5 m DEM (AHD)" });
@@ -535,6 +546,7 @@ export function processData(osm, cad, site, opts, libs, terrain = null, nswb = n
     try { fillFromLots(model, roadAxes, opts.addrPts ? opts.addrPts.map(([la, lo]) => P(la, lo)) : null, libs, place); }
     catch (e) { model.warnings.push("Lot-based estimates failed: " + e.message); }
   }
+  model.warnings = [...new Set(model.warnings)];
   return model;
 }
 
@@ -545,13 +557,13 @@ function fillFromLots(model, roadAxes, addrPts, libs, place) {
     near.push(...roadPolygons(pts, width + 2 * S.LOT_FILL_FRONT_SETBACK_M));
     far.push(...roadPolygons(pts, width + 2 * S.LOT_FILL_DEPTH_M));
   }
-  const nearU = libs.union(...near), farU = libs.union(...far);
+  const nearU = safeUnion(libs.union, near), farU = safeUnion(libs.union, far);
   const bbox = (r) => r.reduce((b, p) => [Math.min(b[0], p[0]), Math.min(b[1], p[1]), Math.max(b[2], p[0]), Math.max(b[3], p[1])], [Infinity, Infinity, -Infinity, -Infinity]);
   const existing = model.buildings.map((b) => ({ ring: b.ring, c: centroid(b.ring), bb: bbox(b.ring) }));
   const seen = new Set();
   for (const lot of model.lots) {
     const area = Math.abs(signedArea(lot.ring));
-    if (area < 40 || area > 2500) continue;
+    if (area < 40 || area > (addrPts ? 2500 : 1200)) continue; // without address data, only typical house-lot sizes
     const key = centroid(lot.ring).map((v) => v.toFixed(1)).join(",");
     if (seen.has(key)) continue; seen.add(key);
     const lb = bbox(lot.ring), lc = centroid(lot.ring);
@@ -559,7 +571,8 @@ function fillFromLots(model, roadAxes, addrPts, libs, place) {
       (pointInRing(e.c, lot.ring) || pointInRing(lc, e.ring)));
     if (occupied) continue;
     if (addrPts && !addrPts.some((p) => p[0] >= lb[0] && p[0] <= lb[2] && p[1] >= lb[1] && p[1] <= lb[3] && pointInRing(p, lot.ring))) continue;
-    const zone = libs.difference(libs.intersection([lot.ring], farU), nearU);
+    let zone;
+    try { zone = libs.difference(libs.intersection([lot.ring.map(snap)], farU), nearU); } catch (e) { continue; }
     for (const poly of zone) {
       const ring = cleanRing(poly[0]);
       if (!ring || Math.abs(signedArea(ring)) < 15) continue;
