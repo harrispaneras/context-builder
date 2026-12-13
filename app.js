@@ -3,7 +3,7 @@ import * as THREE from "./lib/three.module.min.js";
 import { OrbitControls } from "./lib/OrbitControls.js";
 import { earcut, union, intersection, difference, Delaunator } from "./lib/geomlibs.js?v=15";
 import { readPoints, parseHeader } from "./lidar.js?v=17";
-import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, applyLidar, LIDAR_LAYER, SETTINGS } from "./core.js?v=17";
+import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, applyLidar, LIDAR_LAYER, SETTINGS } from "./core.js?v=18";
 
 const NOMINATIM = "https://nominatim.openstreetmap.org/search";
 const OVERPASS = [
@@ -552,7 +552,7 @@ function renderPreview() {
     if (b.mesh) {
       const geo = meshGeometry(b.mesh, o);
       group.add(new THREE.Mesh(geo, MAT[b.layer]));
-      group.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo, 28), MAT.edge));
+      group.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo, b.roofForm === "surface" ? 45 : 20), MAT.edge));
       continue;
     }
     const shape = new THREE.Shape(b.ring.slice(0, -1).map((p) => new THREE.Vector2(p[0] - o[0], p[1] - o[1])));

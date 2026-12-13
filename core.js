@@ -933,43 +933,128 @@ export function applyLidar(model, cloud, libs, log = () => {}) {
     const top = quantile(zs, 0.97);
     if (top - ground < 2 || top - ground > 350) continue;
 
-    // roof surface: 1 m grid of max heights inside the footprint, gaps filled, 3x3 median smoothed
-    const cs = 1, W = Math.ceil((maxx - minx) / cs) + 1, H = Math.ceil((maxy - miny) / cs) + 1;
-    let G = new Float32Array(W * H).fill(NaN);
-    for (const i of roofPts) {
-      const k = Math.floor((Y[i] - miny) / cs) * W + Math.floor((X[i] - minx) / cs);
-      if (!(G[k] >= cloud.z[i])) G[k] = cloud.z[i];
-    }
-    for (let pass = 0; pass < 8; pass++) {
-      let empty = 0; const C = G.slice();
-      for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
-        const k = j * W + i; if (!Number.isNaN(C[k])) continue;
-        let s = 0, c = 0;
-        for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
-          const ii = i + di, jj = j + dj;
-          if (ii >= 0 && jj >= 0 && ii < W && jj < H && !Number.isNaN(C[jj * W + ii])) { s += C[jj * W + ii]; c++; }
-        }
-        if (c) G[k] = s / c; else empty++;
+    // roof: first try clean roof forms (flat / skillion / gable) fitted to the points;
+    // complex roofs fall back to a smoothed 1 m surface
+    const fit = fitRoof(b.ring, roofPts.map((i) => [X[i], Y[i], cloud.z[i]]));
+    let roofZ, ridge = null, form;
+    if (fit) {
+      form = fit.form; ridge = fit.ridge;
+      roofZ = (x, y) => Math.min(Math.max(fit.z(x, y), ground + 2), top + 0.5);
+    } else {
+      form = "surface";
+      const cs = 1, W = Math.ceil((maxx - minx) / cs) + 1, H = Math.ceil((maxy - miny) / cs) + 1;
+      const cells = new Map();
+      for (const i of roofPts) {
+        const k = Math.floor((Y[i] - miny) / cs) * W + Math.floor((X[i] - minx) / cs);
+        let a = cells.get(k); if (!a) cells.set(k, (a = [])); a.push(cloud.z[i]);
       }
-      if (!empty) break;
+      let G = new Float32Array(W * H).fill(NaN);
+      for (const [k, a] of cells) { a.sort((p, q) => p - q); G[k] = a[Math.floor(0.85 * (a.length - 1))]; }
+      for (let pass = 0; pass < 8; pass++) {
+        let empty = 0; const C = G.slice();
+        for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
+          const k = j * W + i; if (!Number.isNaN(C[k])) continue;
+          let sum = 0, c = 0;
+          for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
+            const ii = i + di, jj = j + dj;
+            if (ii >= 0 && jj >= 0 && ii < W && jj < H && !Number.isNaN(C[jj * W + ii])) { sum += C[jj * W + ii]; c++; }
+          }
+          if (c) G[k] = sum / c; else empty++;
+        }
+        if (!empty) break;
+      }
+      G = median3(median3(G, W, H), W, H);
+      G = mean3(G, W, H);
+      const bil = (x, y) => {
+        let fx = (x - minx) / cs - 0.5, fy = (y - miny) / cs - 0.5;
+        fx = Math.min(Math.max(fx, 0), W - 1.001); fy = Math.min(Math.max(fy, 0), H - 1.001);
+        const i = Math.floor(fx), j = Math.floor(fy), u = fx - i, w = fy - j;
+        const g = (ii, jj) => { const v = G[Math.min(H - 1, jj) * W + Math.min(W - 1, ii)]; return Number.isNaN(v) ? top : v; };
+        return (1 - u) * (1 - w) * g(i, j) + u * (1 - w) * g(i + 1, j) + (1 - u) * w * g(i, j + 1) + u * w * g(i + 1, j + 1);
+      };
+      roofZ = (x, y) => Math.min(Math.max(bil(x, y), ground + 2), top + 0.5);
     }
-    G = median3(G, W, H);
-    const roofZ = (x, y) => {
-      const i = Math.min(W - 1, Math.max(0, Math.floor((x - minx) / cs))), j = Math.min(H - 1, Math.max(0, Math.floor((y - miny) / cs)));
-      const v = G[j * W + i];
-      return Number.isNaN(v) ? top : Math.min(Math.max(v, ground + 2), top + 0.5);
-    };
-    const mesh = buildingMesh(b.ring, roofZ, ground - SETTINGS.BUILDING_EMBED_M, libs);
+    const mesh = buildingMesh(b.ring, roofZ, ground - SETTINGS.BUILDING_EMBED_M, libs, { ridge, pullIn: form === "surface" ? 1 : 0, step: form === "surface" ? 1 : 2 });
     if (!mesh) continue;
     b.mesh = mesh;
     b.z0 = ground - SETTINGS.BUILDING_EMBED_M; b.z1 = top; b.ground = ground;
     b.attrs = { ...b.attrs, height_m: r2(top - ground), height_source: "LiDAR", ground_rl: r2(ground), top_rl: r2(top),
-      eave_rl: r2(quantile(zs, 0.15)), lidar_points: roofPts.length, footprint_from: b.attrs.source || b.source };
-    b.layer = LIDAR_LAYER; b.lidar = true;
+      eave_rl: r2(quantile(zs, 0.15)), roof_form: form, lidar_points: roofPts.length, footprint_from: b.attrs.source || b.source };
+    b.layer = LIDAR_LAYER; b.lidar = true; b.roofForm = form;
     measured++;
   }
   model.stats.Lidar = measured;
   return { measured, shift: [dx, dy], classified: hasBuildingClass };
+}
+
+// Fit simple roof forms in the footprint's own axes. Returns {form, z(x,y), ridge} or null.
+function fitRoof(ring, pts) {
+  if (pts.length < 20) return null;
+  const sample = pts.length > 3000 ? pts.filter((_, i) => i % Math.ceil(pts.length / 3000) === 0) : pts;
+  // footprint axes: longest edge direction
+  let ax = 1, ay = 0, best = 0;
+  for (let i = 0; i < ring.length - 1; i++) {
+    const dx = ring[i + 1][0] - ring[i][0], dy = ring[i + 1][1] - ring[i][1], L = Math.hypot(dx, dy);
+    if (L > best) { best = L; ax = dx / L; ay = dy / L; }
+  }
+  const c = centroid(ring);
+  const U = (x, y) => (x - c[0]) * ax + (y - c[1]) * ay, Vv = (x, y) => -(x - c[0]) * ay + (y - c[1]) * ax;
+  const uv = sample.map(([x, y, z]) => [U(x, y), Vv(x, y), z]);
+  const trimmedRms = (res) => { const a = res.map(Math.abs).sort((p, q) => p - q); const k = Math.max(1, Math.floor(a.length * 0.85)); let s2 = 0; for (let i = 0; i < k; i++) s2 += a[i] * a[i]; return Math.sqrt(s2 / k); };
+  const cands = [];
+  // flat
+  const zMed = quantile(uv.map((p) => p[2]), 0.5);
+  cands.push({ form: "flat", rms: trimmedRms(uv.map((p) => p[2] - zMed)), pen: 0, f: () => zMed });
+  // single plane (skillion / mono-pitch, any direction)
+  const pl = lsq(uv.map(([u, v]) => [1, u, v]), uv.map((p) => p[2]));
+  if (pl) cands.push({ form: "skillion", rms: trimmedRms(uv.map(([u, v, z]) => z - (pl[0] + pl[1] * u + pl[2] * v))), pen: 0.04,
+    f: (u, v) => pl[0] + pl[1] * u + pl[2] * v });
+  // gables: ridge along the long axis (|v - v0|) or across it (|u - u0|)
+  for (const along of [true, false]) {
+    const coord = uv.map((p) => (along ? p[1] : p[0]));
+    const lo = quantile(coord, 0.25), hi = quantile(coord, 0.75);
+    for (let k = 0; k <= 10; k++) {
+      const m0 = lo + (hi - lo) * k / 10;
+      const g = lsq(uv.map((p, i) => [1, Math.abs(coord[i] - m0), along ? p[0] : p[1]]), uv.map((p) => p[2]));
+      if (!g || g[1] > -0.05) continue;                                  // must fall away from the ridge
+      cands.push({ form: "gable", rms: trimmedRms(uv.map((p, i) => p[2] - (g[0] + g[1] * Math.abs(coord[i] - m0) + g[2] * (along ? p[0] : p[1])))), pen: 0.08,
+        f: (u, v) => g[0] + g[1] * Math.abs((along ? v : u) - m0) + g[2] * (along ? u : v), along, m0 });
+    }
+  }
+  cands.sort((a, b) => a.rms + a.pen - (b.rms + b.pen));
+  const win = cands[0];
+  if (!win || win.rms > 0.3) return null;
+  const z = (x, y) => win.f(U(x, y), Vv(x, y));
+  let ridge = null;
+  if (win.form === "gable") {
+    const big = 500, toXY = (u, v) => [c[0] + u * ax - v * ay, c[1] + u * ay + v * ax];
+    ridge = win.along ? [toXY(-big, win.m0), toXY(big, win.m0)] : [toXY(win.m0, -big), toXY(win.m0, big)];
+  }
+  return { form: win.form, z, ridge, rms: win.rms };
+}
+// least squares via normal equations (small systems)
+function lsq(A, b) {
+  const n = A[0].length, M = Array.from({ length: n }, () => new Float64Array(n + 1));
+  for (let r = 0; r < A.length; r++) for (let i = 0; i < n; i++) { for (let j = 0; j < n; j++) M[i][j] += A[r][i] * A[r][j]; M[i][n] += A[r][i] * b[r]; }
+  for (let i = 0; i < n; i++) {
+    let p = i; for (let r = i + 1; r < n; r++) if (Math.abs(M[r][i]) > Math.abs(M[p][i])) p = r;
+    [M[i], M[p]] = [M[p], M[i]];
+    if (Math.abs(M[i][i]) < 1e-9) return null;
+    for (let r = 0; r < n; r++) if (r !== i) { const f = M[r][i] / M[i][i]; for (let j = i; j <= n; j++) M[r][j] -= f * M[i][j]; }
+  }
+  return Array.from({ length: n }, (_, i) => M[i][n] / M[i][i]);
+}
+function mean3(G, W, H) {
+  const out = G.slice();
+  for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
+    let s = 0, c = 0;
+    for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
+      const ii = i + di, jj = j + dj;
+      if (ii >= 0 && jj >= 0 && ii < W && jj < H) { const v = G[jj * W + ii]; if (!Number.isNaN(v)) { s += v; c++; } }
+    }
+    if (c) out[j * W + i] = s / c;
+  }
+  return out;
 }
 
 function quantile(arr, q) {
@@ -1005,17 +1090,28 @@ function rasterize(ring, minx, miny, cell, W, H, mask) {
 }
 
 // Closed building mesh: Delaunay roof over edge + interior nodes, walls down to the base, flat floor.
-function buildingMesh(ring, roofZ, z0, libs) {
-  const edge = densify(ring, 1).slice(0, -1);
+function buildingMesh(ring, roofZ, z0, libs, opt = {}) {
+  const step = opt.step || 1;
+  const edge = densify(ring, step).slice(0, -1);
   const ne = edge.length;
   if (ne < 3) return null;
   const c = centroid(ring);
-  const pull = (p) => { const vx = c[0] - p[0], vy = c[1] - p[1], L = Math.hypot(vx, vy) || 1, d = Math.min(0.6, L * 0.3); return [p[0] + vx / L * d, p[1] + vy / L * d]; };
+  const pullD = opt.pullIn ?? 0.6;
+  const pull = (p) => { if (!pullD) return p; const vx = c[0] - p[0], vy = c[1] - p[1], L = Math.hypot(vx, vy) || 1, d = Math.min(pullD, L * 0.3); return [p[0] + vx / L * d, p[1] + vy / L * d]; };
   const nodes = edge.slice();
   let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
   for (const p of ring) { minx = Math.min(minx, p[0]); miny = Math.min(miny, p[1]); maxx = Math.max(maxx, p[0]); maxy = Math.max(maxy, p[1]); }
-  for (let x = Math.ceil(minx) + 0.5; x < maxx; x += 1) for (let y = Math.ceil(miny) + 0.5; y < maxy; y += 1)
-    if (pointInRing([x, y], ring) && edge.every((e) => Math.hypot(e[0] - x, e[1] - y) > 0.5)) nodes.push([x, y]);
+  const far = (x, y, d) => nodes.every((e) => Math.hypot(e[0] - x, e[1] - y) > d);
+  // ridge line nodes make gable ridges crisp
+  if (opt.ridge) {
+    const [a, b2] = opt.ridge, L = Math.hypot(b2[0] - a[0], b2[1] - a[1]);
+    for (let t = 0; t <= L; t += 0.5) {
+      const x = a[0] + (b2[0] - a[0]) * t / L, y = a[1] + (b2[1] - a[1]) * t / L;
+      if (pointInRing([x, y], ring) && far(x, y, 0.3)) nodes.push([x, y]);
+    }
+  }
+  for (let x = Math.ceil(minx / step) * step + step / 2; x < maxx; x += step) for (let y = Math.ceil(miny / step) * step + step / 2; y < maxy; y += step)
+    if (pointInRing([x, y], ring) && far(x, y, step * 0.45)) nodes.push([x, y]);
   const flat = new Float64Array(nodes.length * 2);
   nodes.forEach((p, i) => { flat[2 * i] = p[0]; flat[2 * i + 1] = p[1]; });
   const tri = new libs.Delaunator(flat).triangles;
