@@ -2,7 +2,7 @@
 import * as THREE from "./lib/three.module.min.js";
 import { OrbitControls } from "./lib/OrbitControls.js";
 import { earcut, union } from "./lib/geomlibs.js";
-import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, SETTINGS } from "./core.js?v=8";
+import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, SETTINGS } from "./core.js?v=9";
 
 const NOMINATIM = "https://nominatim.openstreetmap.org/search";
 const OVERPASS = [
@@ -153,12 +153,13 @@ async function nswGeocode(q) {
   const a = +m[1], b = m[3] ? Math.min(+m[3], a + 40) : a;
   const nums = [];
   for (let n = a; n <= b; n += a === b ? 1 : (b - a) % 2 === 0 ? 2 : 1) nums.push(n);
-  const hits = [];
-  for (const n of nums.slice(0, 12)) {
-    const res = await (await fetch(NSW_ADDR + "?" + new URLSearchParams({
-      where: `address LIKE '${n}${n === a ? m[2] : ""} ${words}%'`, outFields: "address", returnGeometry: "true",
-      outSR: 4326, f: "json", resultRecordCount: 3 }))).json();
-    const f = (res.features || [])[0];
+  // exact matches are fast even when an address doesn't exist; "starts with" searches can stall, so they're a last resort
+  const query = (where, ms) => fetch(NSW_ADDR + "?" + new URLSearchParams({ where, outFields: "address", returnGeometry: "true",
+    outSR: 4326, f: "json", resultRecordCount: 3 }), {}, ms).then((r) => r.json()).then((j) => (j.features || [])[0] || null).catch(() => null);
+  const exact = await Promise.all(nums.slice(0, 12).map((n) => query(`address = '${n}${n === a ? m[2] : ""} ${words}'`, 8000)));
+  const hits = exact.filter(Boolean).map((f) => ({ lat: f.geometry.y, lon: f.geometry.x, address: f.attributes.address }));
+  if (!hits.length) {
+    const f = await query(`address LIKE '${a}${m[2]} ${words}%'`, 10000);
     if (f) hits.push({ lat: f.geometry.y, lon: f.geometry.x, address: f.attributes.address });
   }
   if (!hits.length) return null;
