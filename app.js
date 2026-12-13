@@ -5,7 +5,12 @@ import { earcut, union } from "./lib/geomlibs.js";
 import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, SETTINGS } from "./core.js";
 
 const NOMINATIM = "https://nominatim.openstreetmap.org/search";
-const OVERPASS = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter"];
+const OVERPASS = [
+  "https://overpass-api.de/api/interpreter",
+  "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+  "https://overpass.private.coffee/api/interpreter",
+  "https://overpass.kumi.systems/api/interpreter",
+];
 const SIX = ["https://maps.six.nsw.gov.au", "https://maps1.six.nsw.gov.au"];
 const CADASTRE = "/arcgis/rest/services/public/NSW_Cadastre/MapServer/9/query";
 const NSW_BUILDINGS = "/arcgis/rest/services/sixmaps/LPIMap/MapServer/66/query";
@@ -171,14 +176,24 @@ async function fetchOsm({ lat, lon }, radius) {
 );
 out body geom;`;
   let last;
-  for (const url of OVERPASS) {
-    try {
-      const resp = await fetch(url, { method: "POST", body: new URLSearchParams({ data: q }) });
-      if (!resp.ok) throw new Error(`${resp.status} ${resp.statusText}`);
-      return await resp.json();
-    } catch (e) { last = e; log(`  ${new URL(url).host} failed (${e.message}), trying next…`); }
+  // two rounds through the mirrors; busy servers (429/502/504) get a short pause before the next round
+  for (let round = 0; round < 2; round++) {
+    for (const url of OVERPASS) {
+      const host = new URL(url).host;
+      try {
+        progress.set("osm", "run", round ? `retrying ${host}…` : `trying ${host}…`);
+        const resp = await fetch(url, { method: "POST", body: new URLSearchParams({ data: q }) });
+        const text = await resp.text();
+        if (!resp.ok) throw new Error(resp.status === 429 || resp.status >= 502 ? `busy (${resp.status})` : `error ${resp.status}`);
+        if (!text.trim().startsWith("{")) throw new Error("returned an error page instead of data");
+        const json = JSON.parse(text);
+        if (json.remark && /error|timed out|runtime/i.test(json.remark) && !(json.elements || []).length) throw new Error(json.remark.slice(0, 80));
+        return json;
+      } catch (e) { last = e; log(`  OpenStreetMap ${host}: ${e.message}`); }
+    }
+    if (round === 0) { progress.set("osm", "run", "all busy, waiting 5 s…"); await new Promise((r) => setTimeout(r, 5000)); }
   }
-  throw new Error("OpenStreetMap request failed: " + last.message);
+  throw new Error("OpenStreetMap servers are all busy right now. Wait a minute and click Build again. (" + last.message + ")");
 }
 
 function envelope({ lat, lon }, radius) {
