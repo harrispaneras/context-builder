@@ -24,7 +24,39 @@ function log(msg, err = false) {
   el.appendChild(line);
   el.scrollTop = el.scrollHeight;
 }
-const busy = (on, text = "Working…") => { $("busy").textContent = text; $("busy").classList.toggle("on", on); };
+// ---------------------------------------------------------- progress panel
+// steps: [{key, label, weight}] ; status: wait | run | ok | fail
+const progress = {
+  steps: [], t0: 0, timer: null,
+  start(title, steps) {
+    this.steps = steps.map((s) => ({ ...s, status: "wait", frac: 0, note: "" }));
+    this.t0 = performance.now();
+    $("ptext").textContent = title;
+    $("busy").classList.add("on");
+    clearInterval(this.timer);
+    this.timer = setInterval(() => this.render(), 250);
+    this.render();
+  },
+  set(key, status, note = "", frac) {
+    const s = this.steps.find((x) => x.key === key); if (!s) return;
+    s.status = status; s.note = note;
+    s.frac = frac ?? (status === "ok" || status === "fail" ? 1 : s.frac);
+    this.render();
+  },
+  render() {
+    const total = this.steps.reduce((a, s) => a + s.weight, 0) || 1;
+    const done = this.steps.reduce((a, s) => a + s.weight * s.frac, 0);
+    $("pfill").style.width = `${Math.max(4, Math.round(100 * done / total))}%`;
+    $("ptime").textContent = `${((performance.now() - this.t0) / 1000).toFixed(0)} s`;
+    const icon = { wait: "○", run: "⟳", ok: "✓", fail: "✕" };
+    $("psteps").innerHTML = this.steps.map((s) =>
+      `<div class="${s.status}"><span>${icon[s.status]} ${s.label}</span><span>${s.note}</span></div>`).join("");
+  },
+  stop() { clearInterval(this.timer); $("busy").classList.remove("on"); },
+};
+const nextFrame = () => new Promise((r) => setTimeout(r, 30));
+// simple one-line busy state (search, download)
+const busy = (on, text = "Working…") => on ? progress.start(text, []) : progress.stop();
 
 // ---------------------------------------------------------------------- map
 const map = L.map("map", { zoomControl: true }).setView([-33.8688, 151.2093], 15);
@@ -178,7 +210,9 @@ async function fetchTerrain(site, radius) {
         const v = parseFloat(smp.value);
         if (Number.isFinite(v) && v > -100 && v < 3000) values[s + smp.locationId] = v;
       }
-      done++; busy(true, `Downloading terrain… ${Math.round(100 * done / Math.ceil(plan.points.length / BATCH))}%`);
+      done++;
+      const total = Math.ceil(plan.points.length / BATCH);
+      progress.set("terrain", "run", `${Math.round(100 * done / total)}%`, done / total);
     }
   };
   await Promise.all([worker(), worker(), worker()]);
@@ -189,33 +223,50 @@ async function fetchTerrain(site, radius) {
 
 async function build() {
   if (!state.site) return;
-  busy(true, "Downloading map data…");
+  progress.start("Building context…", [
+    { key: "osm", label: "OpenStreetMap buildings, roads, rail", weight: 35 },
+    { key: "terrain", label: "Terrain (NSW elevation)", weight: 30 },
+    { key: "cad", label: "Lot boundaries (NSW cadastre)", weight: 10 },
+    { key: "nswb", label: "Extra NSW building outlines", weight: 10 },
+    { key: "geom", label: "Building geometry", weight: 10 },
+    { key: "preview", label: "3D preview", weight: 5 },
+  ]);
   log(`Building ${state.radius} m around ${state.site.label.split(",")[0]}…`);
-  const soft = (name, p) => p.catch((e) => { log(`  ${name} skipped: ${e.message}`, true); return null; });
+  const track = (key, p, soft = true, describe = () => "") => {
+    progress.set(key, "run", "loading…");
+    const t = performance.now();
+    return p.then((v) => { progress.set(key, "ok", describe(v) || `${((performance.now() - t) / 1000).toFixed(1)} s`); return v; },
+      (e) => { progress.set(key, "fail", "skipped"); log(`  ${key} failed: ${e.message}`, true); if (!soft) throw e; return null; });
+  };
   try {
-    const [osm, cad, nswb, terrain] = await Promise.all([
-      fetchOsm(state.site, state.radius),
-      soft("Lot boundaries", fetchCadastre(state.site, state.radius)),
-      soft("NSW building outlines", fetchNswBuildings(state.site, state.radius)),
-      soft("Terrain", fetchTerrain(state.site, state.radius)),
+    const [osm, terrain, cad, nswb] = await Promise.all([
+      track("osm", fetchOsm(state.site, state.radius), false, (v) => `${v.elements.length} features`),
+      track("terrain", fetchTerrain(state.site, state.radius)),
+      track("cad", fetchCadastre(state.site, state.radius), true, (v) => `${v.features?.length || 0} lots`),
+      track("nswb", fetchNswBuildings(state.site, state.radius), true, (v) => `${v.features?.length || 0} outlines`),
     ]);
     Object.assign(state, { osm, cad, nswb, terrain });
     log(`  OpenStreetMap: ${osm.elements.length} features` + (cad ? ` · Lots: ${cad.features?.length || 0}` : "") +
       (nswb ? ` · NSW outlines: ${nswb.features?.length || 0}` : "") + (terrain ? ` · Terrain: ${terrain.nx}×${terrain.ny} @ ${terrain.step} m` : ""));
-    rebuildModel();
-    drawOverlay();
+    progress.set("geom", "run", "working…"); await nextFrame();
+    rebuildModel(false);
+    progress.set("geom", "ok", `${state.model.buildings.length} buildings`);
+    progress.set("preview", "run", "drawing…"); await nextFrame();
+    renderPreview(); drawOverlay();
+    progress.set("preview", "ok");
     $("download").disabled = false;
-  } catch (e) { log(e.message, true); }
-  busy(false);
+    await new Promise((r) => setTimeout(r, 600));
+  } catch (e) { log(e.message, true); await new Promise((r) => setTimeout(r, 1500)); }
+  progress.stop();
 }
 $("build").addEventListener("click", build);
 
-function rebuildModel() {
+function rebuildModel(draw = true) {
   state.model = processData(state.osm, state.cad, state.site, { mode: state.mode, radius: state.radius },
     { union, earcut }, state.terrain, state.nswb);
   state.model.warnings.forEach((w) => log("  " + w, true));
   showStats();
-  renderPreview();
+  if (draw) renderPreview();
 }
 
 function showStats() {
@@ -388,6 +439,7 @@ async function download() {
   if (!state.model) return;
   busy(true, "Writing .3dm…");
   try {
+    await nextFrame();
     rhinoPromise ||= import("./lib/rhino3dm.module.min.js").then((mod) => mod.default());
     const rhino = await rhinoPromise;
     const inc = include(), m = state.model;

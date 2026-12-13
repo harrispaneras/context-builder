@@ -69,6 +69,21 @@
   .busy { position: absolute; inset: 0; display: none; place-items: center; background: #f4f3efaa; z-index: 900;
     font-weight: 600; }
   .busy.on { display: grid; }
+  .pcard { width: min(380px, 85%); background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 16px 18px; box-shadow: 0 8px 30px #0000001a; font-weight: 400; }
+  .ptitle { display: flex; justify-content: space-between; font-weight: 600; margin-bottom: 10px; }
+  .ptitle #ptime { color: var(--muted); font-weight: 500; font-variant-numeric: tabular-nums; }
+  .pbar { height: 8px; border-radius: 99px; background: #ecebe6; overflow: hidden; }
+  .pfill { height: 100%; width: 0%; border-radius: 99px; transition: width .35s ease;
+    background: repeating-linear-gradient(-45deg, var(--accent) 0 10px, #e2654d 10px 20px);
+    background-size: 28px 28px; animation: stripes .8s linear infinite; }
+  @keyframes stripes { to { background-position: 28px 0; } }
+  .psteps { margin-top: 12px; display: grid; gap: 4px; font-size: 12.5px; }
+  .psteps div { display: flex; justify-content: space-between; gap: 10px; color: var(--muted); }
+  .psteps div.run { color: var(--ink); }
+  .psteps div.ok { color: var(--ok); }
+  .psteps div.fail { color: var(--accent); }
+  .psteps div span:last-child { font-variant-numeric: tabular-nums; }
   footer { padding: 14px 22px; color: var(--muted); font-size: 11px; margin-top: auto; }
   footer a { color: inherit; }
   @media (max-width: 800px) { .app { grid-template-columns: 1fr; grid-template-rows: auto 70vh; } }
@@ -154,7 +169,13 @@
         <div><span class="sw" style="background:var(--est)"></span>Height estimated</div>
         <div><span class="sw" style="background:var(--nsw)"></span>NSW outline, estimated</div>
       </div>
-      <div class="busy" id="busy">Working…</div>
+      <div class="busy" id="busy">
+        <div class="pcard">
+          <div class="ptitle"><span id="ptext">Working…</span><span id="ptime"></span></div>
+          <div class="pbar"><div class="pfill" id="pfill"></div></div>
+          <div class="psteps" id="psteps"></div>
+        </div>
+      </div>
     </div>
   </main>
 </div>
