@@ -141,6 +141,26 @@ export function terrainSamplePlan(site, radius) {
   return { e0, n0, step, nx: n, ny: n, points };
 }
 
+// Terrain grid (same shape as makeTerrain's) from the LiDAR ground points (class 2), 2 m cells, MGA coordinates.
+export function terrainFromCloud(cloud, step = 2) {
+  let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+  for (let i = 0; i < cloud.n; i++) if (cloud.c[i] === 2) {
+    const x = cloud.x[i], y = cloud.y[i];
+    if (x < minx) minx = x; if (x > maxx) maxx = x; if (y < miny) miny = y; if (y > maxy) maxy = y;
+  }
+  if (!Number.isFinite(minx)) return null;
+  const nx = Math.ceil((maxx - minx) / step) + 1, ny = Math.ceil((maxy - miny) / step) + 1;
+  const sum = new Float64Array(nx * ny), cnt = new Uint32Array(nx * ny);
+  for (let i = 0; i < cloud.n; i++) if (cloud.c[i] === 2) {
+    const k = Math.round((cloud.y[i] - miny) / step) * nx + Math.round((cloud.x[i] - minx) / step);
+    sum[k] += cloud.z[i]; cnt[k]++;
+  }
+  const values = Array.from({ length: nx * ny }, (_, k) => (cnt[k] ? sum[k] / cnt[k] : null));
+  const t = makeTerrain({ e0: minx, n0: miny, step, nx, ny }, values);
+  if (t) t.source = "LiDAR ground (2 m)";
+  return t;
+}
+
 export function makeTerrain(plan, values) {
   const { nx, ny } = plan;
   const z = values.map((v) => (v == null || !Number.isFinite(v) ? null : v));
@@ -654,7 +674,7 @@ export function processData(osm, cad, site, opts, libs, terrain = null, nswb = n
     try { walkMerged = libs.difference(walkMerged, roadMerged); } catch (e) { /* keep overlaps */ }
   }
 
-  if (terrain) addMesh("Context::Terrain", terrainMesh(sitePt, opts.radius || 200, zAt), { source: "NSW 5 m DEM (AHD)" });
+  if (terrain) addMesh("Context::Terrain", terrainMesh(sitePt, opts.radius || 200, zAt), { source: terrain.source || "NSW 5 m DEM (AHD)" });
   if (libs && libs.earcut) {
     for (const poly of roadMerged) addMesh("Context::Roads::Road surface",
       drapedPolygonMesh(libs.earcut, poly, surfZ, terrain || bridges.length ? 4 : 1e9, terrain ? 0.06 : 0.02), { note: "approximate road surface" });

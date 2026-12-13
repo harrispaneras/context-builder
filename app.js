@@ -3,7 +3,7 @@ import * as THREE from "./lib/three.module.min.js";
 import { OrbitControls } from "./lib/OrbitControls.js";
 import { earcut, union, intersection, difference, Delaunator } from "./lib/geomlibs.js?v=21";
 import { readPoints, parseHeader } from "./lidar.js?v=21";
-import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, applyLidar, LIDAR_LAYER, SETTINGS } from "./core.js?v=21";
+import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, terrainFromCloud, applyLidar, LIDAR_LAYER, SETTINGS } from "./core.js?v=22";
 
 const NOMINATIM = "https://nominatim.openstreetmap.org/search";
 const OVERPASS = [
@@ -696,6 +696,9 @@ async function loadLidar(files) {
     let k = 0;
     for (const c of parts) { merged.x.set(c.x, k); merged.y.set(c.y, k); merged.z.set(c.z, k); merged.c.set(c.c, k); k += c.n; }
     state.cloud = merged;
+    // LiDAR ground is finer (2 m) than the 5 m elevation service and doesn't depend on it
+    const lt = terrainFromCloud(merged);
+    if (lt) { state.terrain = lt; log("  Terrain now from LiDAR ground points (2 m)"); }
     progress.set("fit", "run", "working…"); await nextFrame();
     rebuildModel(false);
     const s = state.model.stats.Lidar || 0;
