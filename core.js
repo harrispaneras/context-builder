@@ -448,6 +448,38 @@ export function processData(osm, cad, site, opts, libs, terrain = null, nswb = n
     }
   }
 
+  // ---- bridge spans: join bridge pieces that share ends, so decks are continuous
+  const bridgeEndZ = (() => {
+    const key = (p) => `${Math.round(p[0] * 2)},${Math.round(p[1] * 2)}`;
+    const ways = [];
+    for (const el of elements) {
+      const t = el.tags || {};
+      if (el.type !== "way" || !el.geometry || verticalKind(t) !== "bridge" || !(t.highway || (t.railway && RAIL_TYPES.has(t.railway)))) continue;
+      const pts = el.geometry.map((g) => P(g.lat, g.lon));
+      ways.push([pts[0], pts[pts.length - 1]]);
+    }
+    const deg = new Map(), adj = new Map(), pos = new Map();
+    for (const [a, b] of ways) for (const [p, q] of [[a, b], [b, a]]) {
+      const k = key(p); pos.set(k, p); deg.set(k, (deg.get(k) || 0) + 1);
+      if (!adj.has(k)) adj.set(k, new Set()); adj.get(k).add(key(q));
+    }
+    const comp = new Map();
+    for (const k of adj.keys()) {
+      if (comp.has(k)) continue;
+      const members = [], stack = [k]; comp.set(k, members);
+      while (stack.length) { const c = stack.pop(); members.push(c); for (const n of adj.get(c)) if (!comp.has(n)) { comp.set(n, members); stack.push(n); } }
+    }
+    return (p, zg) => {
+      const k = key(p);
+      if (!deg.has(k) || deg.get(k) < 2) return zg;                       // a true end: use the ground there
+      const outer = comp.get(k).filter((m) => deg.get(m) === 1).map((m) => pos.get(m));
+      if (outer.length < 2) return zg;
+      const near = outer.map((o) => [Math.hypot(o[0] - p[0], o[1] - p[1]), zAt(o[0], o[1])]).sort((x, y) => x[0] - y[0]).slice(0, 2);
+      const [[da, za], [db, zb]] = near;
+      return (za * db + zb * da) / ((da + db) || 1);                       // interpolate between the span's real ends
+    };
+  })();
+
   // ---- roads, paths, rail
   const roadPolys = [], roadAxes = [];
   for (const el of elements) {
@@ -471,7 +503,7 @@ export function processData(osm, cad, site, opts, libs, terrain = null, nswb = n
           { ...attrs, note: "tunnel depth approximate" });
         model.stats.tunnels++;
       } else if (vk === "bridge") {
-        const path = bridgePath(pts, layerN, zAt);
+        const path = bridgePath(pts, layerN, zAt, bridgeEndZ);
         addMesh("Context::Roads::Bridges", ribbonMesh(path, width), attrs);
         model.centrelines.push({ pts3: path, attrs });
         model.stats.bridges++;
@@ -495,7 +527,7 @@ export function processData(osm, cad, site, opts, libs, terrain = null, nswb = n
           { ...attrs, note: "tunnel depth approximate" });
         model.stats.tunnels++;
       } else if (vk === "bridge") {
-        path = bridgePath(pts, layerN, zAt);
+        path = bridgePath(pts, layerN, zAt, bridgeEndZ);
         addMesh("Context::Rail::Bridges", ribbonMesh(path, S.TRACK_WIDTH_M * tracks + 1), attrs);
         model.stats.bridges++;
       } else {
@@ -602,17 +634,18 @@ function tunnelPath(pts, layerN, zAt) {
   const depth = Math.max(S.TUNNEL_MIN_DEPTH_M, Math.abs(Math.min(layerN, -1)) * S.TUNNEL_DEPTH_PER_LAYER_M);
   return d.map((p, i) => [p[0], p[1], g[i] - depth]);
 }
-function bridgePath(pts, layerN, zAt) {
-  const S = SETTINGS, d = densify(pts, 5);
+// Bridges: the deck runs straight between the ground levels at its two ends (where it joins the
+// road network), and is kept at least a little above the ground it crosses (cuttings, roads, creeks).
+// Consecutive bridge ways that share an end are treated as one span so the deck is continuous.
+function bridgePath(pts, layerN, zAt, endZ) {
+  const d = densify(pts, 5);
   const zs = d.map((p) => zAt(p[0], p[1]));
-  const z0 = zs[0], z1 = zs[zs.length - 1];
+  const z0 = endZ ? endZ(d[0], zs[0]) : zs[0], z1 = endZ ? endZ(d[d.length - 1], zs[zs.length - 1]) : zs[zs.length - 1];
   let total = 0; const acc = [0];
   for (let i = 1; i < d.length; i++) { total += Math.hypot(d[i][0] - d[i - 1][0], d[i][1] - d[i - 1][1]); acc.push(total); }
-  const clear = Math.max(1, layerN) * S.BRIDGE_CLEARANCE_M;
   return d.map((p, i) => {
-    const lerp = z0 + (z1 - z0) * (total ? acc[i] / total : 0);
-    const arch = total > 30 ? clear * Math.sin(Math.PI * acc[i] / total) : 0.3;
-    return [p[0], p[1], Math.max(lerp, zs[i] + arch) + 0.2];
+    const t = total ? acc[i] / total : 0;
+    return [p[0], p[1], Math.max(z0 + (z1 - z0) * t, zs[i] + 0.3) + 0.1];
   });
 }
 
