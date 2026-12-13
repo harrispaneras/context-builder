@@ -2,7 +2,7 @@
 import * as THREE from "./lib/three.module.min.js";
 import { OrbitControls } from "./lib/OrbitControls.js";
 import { earcut, union } from "./lib/geomlibs.js";
-import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, SETTINGS } from "./core.js?v=7";
+import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, SETTINGS } from "./core.js?v=8";
 
 const NOMINATIM = "https://nominatim.openstreetmap.org/search";
 const OVERPASS = [
@@ -21,6 +21,14 @@ const ABBR = { ST: "STREET", RD: "ROAD", AVE: "AVENUE", AV: "AVENUE", PDE: "PARA
   CL: "CLOSE", SQ: "SQUARE", ESP: "ESPLANADE", GR: "GROVE", HTS: "HEIGHTS", WY: "WAY", PKWY: "PARKWAY", MWY: "MOTORWAY" };
 
 const $ = (id) => document.getElementById(id);
+// every request gets a timeout so a stalled server can never freeze the app
+const _fetch = window.fetch.bind(window);
+const fetch = (url, opts = {}, ms = 45000) => {
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), ms);
+  return _fetch(url, { ...opts, signal: ctl.signal })
+    .catch((e) => { throw e.name === "AbortError" ? new Error(`timed out after ${ms / 1000} s (${new URL(url).host})`) : e; })
+    .finally(() => clearTimeout(t));
+};
 const state = { site: null, radius: 200, mode: "Offset", osm: null, cad: null, nswb: null, terrain: null, model: null };
 
 // ------------------------------------------------------------------ logging
