@@ -1,8 +1,8 @@
 // Context Builder - web app (v2)
 import * as THREE from "./lib/three.module.min.js";
 import { OrbitControls } from "./lib/OrbitControls.js";
-import { earcut, union } from "./lib/geomlibs.js";
-import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, SETTINGS } from "./core.js?v=10";
+import { earcut, union, intersection, difference } from "./lib/geomlibs.js";
+import { processData, build3dm, buildingHeights, llToMga, terrainSamplePlan, makeTerrain, SETTINGS } from "./core.js?v=11";
 
 const NOMINATIM = "https://nominatim.openstreetmap.org/search";
 const OVERPASS = [
@@ -341,7 +341,7 @@ $("build").addEventListener("click", build);
 function rebuildModel(draw = true) {
   state.model = processData(state.osm, state.cad, state.site,
     { mode: state.mode, radius: state.radius, fillFromLots: $("fillLots").checked, addrPts: state.addrPts },
-    { union, earcut }, state.terrain, state.nswb);
+    { union, intersection, difference, earcut }, state.terrain, state.nswb);
   state.model.warnings.forEach((w) => log("  " + w, true));
   showStats();
   if (draw) renderPreview();
